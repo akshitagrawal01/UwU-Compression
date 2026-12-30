@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>UwU Image Viewer</title>
+<link rel="stylesheet" href="viewer.css">
+<header>
+  <label class="button">Open a .uwu file<input type="file" id="file" accept=".uwu,image/x-uwu"></label>
+  <a class="button" id="save" hidden>Save</a>
+  <span id="info" role="status">Choose a file, or drop one here.</span>
+</header>
+<main><img id="image" alt="" hidden></main>
+<script type="module" src="viewer.js"></script>
+</html>

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>.uwu in a web page</title>
+<!-- Serve the package folder with any web server, for example: npx serve . -->
+<p><input type="file" id="file" accept=".uwu"></p>
+<p id="info">Choose a .uwu file.</p>
+<img id="out" alt="">
+<script type="module">
+  import { decodeToBlob } from '../index.js';
+
+  document.getElementById('file').addEventListener('change', async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const info = document.getElementById('info');
+    try {
+      const blob = await decodeToBlob(await file.arrayBuffer());
+      const img = document.getElementById('out');
+      URL.revokeObjectURL(img.src);
+      img.src = URL.createObjectURL(blob);
+      info.textContent = `${file.name}: shown as ${blob.type}`;
+    } catch (err) {
+      info.textContent = `Could not open it: ${err.message}`;
+    }
+  });
+</script>
+</html>

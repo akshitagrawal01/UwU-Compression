@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" fill="none">
+  <!-- UwU-Compression icon: the UwUly tile, with the green dot as the sun of a small picture. 40 px and larger. -->
+  <clipPath id="c"><rect x="4.5" y="4.5" width="39" height="39" rx="9.5"/></clipPath>
+  <rect x="2" y="2" width="44" height="44" rx="12" fill="#FBF9F5" stroke="#E4DFD6" stroke-width="1.5"/>
+  <g clip-path="url(#c)">
+    <path d="M0 40 Q9 31.5 18 36.5 T48 33 V48 H0Z" fill="#B5D3A6"/>
+    <path d="M10 48 Q24 34.5 35 37.5 T50 41 V48Z" fill="#2F5A3B"/>
+  </g>
+  <rect x="4.5" y="4.5" width="39" height="39" rx="9.5" stroke="#E4DFD6" stroke-width=".75" stroke-dasharray="3 2"/>
+  <g stroke="#1F2328" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9.6 17.4V23a3.6 3.6 0 0 0 7.2 0V17.4"/>
+    <path d="M20 22.6l2 6.2 2-5.4 2 5.4 2-6.2"/>
+    <path d="M31.2 17.4V23a3.6 3.6 0 0 0 7.2 0V17.4"/>
+  </g>
+  <circle cx="37" cy="10.6" r="2.4" fill="#B5D3A6" stroke="#2F5A3B"/>
+</svg>

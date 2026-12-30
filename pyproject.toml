@@ -1,0 +1,49 @@
+# Builds the Python wheel "uwu-codec". See packaging/README.md. The name is only a suggestion; nothing is published.
+[build-system]
+requires = ["scikit-build-core>=0.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "uwu-codec"
+version = "3.0.0"
+description = "Reads and writes .uwu images (lossy, lossless, transparency, packed JPEG), with a Pillow plugin"
+readme = "packaging/python/README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+keywords = ["uwu", "image", "codec", "compression", "lossless", "pillow"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+]
+
+[project.optional-dependencies]
+pillow = ["pillow>=9.4"]
+
+[project.urls]
+Homepage = "https://github.com/akshitagrawal01/UwU-Compression"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.source-dir = "cpp"
+cmake.define.CODEC_BUILD_CLI = false
+wheel.packages = ["packaging/python/uwu_codec"]
+wheel.py-api = "py3"        # the library is loaded with ctypes, so one wheel fits every Python 3
+wheel.install-dir = ""
+sdist.exclude = ["*"]
+sdist.include = [
+    "/pyproject.toml", "/LICENSE", "/codec_cpp.py",
+    "/cpp/CMakeLists.txt", "/cpp/*.cpp", "/cpp/*.hpp", "/cpp/*.h",
+    "/packaging/python/README.md", "/packaging/python/uwu_codec/*.py",
+]
+
+[tool.cibuildwheel]
+build = "cp312-*"           # one build per platform is enough, see wheel.py-api
+archs = ["native"]
+test-requires = ["pillow"]
+test-command = "python {project}/packaging/python/test_wheel.py"
+linux.environment = { CMAKE_BUILD_PARALLEL_LEVEL = "4" }
+macos.environment = { MACOSX_DEPLOYMENT_TARGET = "11.0", CMAKE_BUILD_PARALLEL_LEVEL = "4" }

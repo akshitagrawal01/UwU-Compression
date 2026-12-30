@@ -1,0 +1,58 @@
+{
+ "samples": {
+  "animation.uwu": {
+   "rgba8": "c76f6bb65f7393df204ebcc4473d3ac72f48b02fa97898c85af1f35a042ac427",
+   "raw": "9261d4c959ee7111d68879924113a803dc45641ebd62dad2672d50858d6f98ed"
+  },
+  "deep_10bit_pq.uwu": {
+   "rgba8": "94fc120e0a31a8a1281024a01bcacd19859a6a984018e4e59b7daf03d0138f26",
+   "raw": "dec594093c925500b23aab16bc8e2fdd6081d115315c5f602e307982538a863f"
+  },
+  "gray.uwu": {
+   "rgba8": "f968156a944ee86c000eb709afd00f3baca05a694e969103ce5944f33297f6c3",
+   "raw": "2961cf40140ece01c05904696368573b4368a71de46e3509de0a2588f3bfb1b5"
+  },
+  "jpeg.uwu": {
+   "rgba8": "203d51dcdaf92cc220de7e881e3bee86ab77f1096a4ccfeacf5974a3ee0d688e",
+   "raw": "203d51dcdaf92cc220de7e881e3bee86ab77f1096a4ccfeacf5974a3ee0d688e"
+  },
+  "jpeg_progressive.uwu": {
+   "rgba8": "5bb5352d62e8fd9de01dcbb7ec1cb376acc8076ee7473405e7fc4efb761b0ca1",
+   "raw": "5bb5352d62e8fd9de01dcbb7ec1cb376acc8076ee7473405e7fc4efb761b0ca1"
+  },
+  "lossless_photo.uwu": {
+   "rgba8": "e07a6b7b84ffad3cc721b4ccb13013bb075539f2e6be2b54fc1e72d7f366de0c",
+   "raw": "20a4a7096f0e3ebc91662c359229ad9a97033313afdf690ebf61a5a61770c0c9"
+  },
+  "lossless_screen.uwu": {
+   "rgba8": "1aad071c44f830f102b754bde43810f86f751e75200ce5700a6b81067d944c65",
+   "raw": "7dea1eaf21edb1c4cc69c347593898039cc03b0a2ac4e000f52b414815ae4f8d"
+  },
+  "lossy.uwu": {
+   "rgba8": "320f97a7c85a295cfee5fb99a54c1a6e772487510221d0963eac911ec2fb7aef",
+   "raw": "1b8afee715f7e3c163fe70a1bc2bf7e0dc5ca125e2af33d40f18bedfbb91fff5"
+  },
+  "lossy_psnr_tiled.uwu": {
+   "rgba8": "53e59a715a082474d5ea61c7a9e053b6c6e182d0b5f184dff0fe6b1b16a60981",
+   "raw": "58b868c5001182acab9dfe017b995394dca40aaacc63d9521b47aee27dbbe2a6"
+  },
+  "rgba_preview.uwu": {
+   "rgba8": "22faab06131a0070e8e213aa7982f1552ab4a12a7da25d02ddb56cdb77bdcf5a",
+   "raw": "22faab06131a0070e8e213aa7982f1552ab4a12a7da25d02ddb56cdb77bdcf5a"
+  }
+ },
+ "encoded": {
+  "rgb-lossless": "fc92aee340502dcc7ebe599d83f778503f68cbf48a6b68c1b79c277df15f0848",
+  "rgb-lossless-fast": "fc92aee340502dcc7ebe599d83f778503f68cbf48a6b68c1b79c277df15f0848",
+  "rgb-q12": "5ddc96796980cff7e60a97e6dc8c903bd9d5e8b3344e659721c1156b6135f8c1",
+  "rgb-q12-fast": "0c5d7da9db396ea615212a91a9eac3b7edce44792feaea8422e49601b77bb5c1",
+  "rgb-q12-realtime": "5852c7a12c16470e2a90ed082f03b4d271b751fbc67f62c65721afc556c35197",
+  "rgb-q5-tuned": "b6cda6529f69d8e93a9eeb1e776227f6ed485781fc2665f147e1580a31b208cc",
+  "rgba-lossless": "c7681a7453aad3e07284ba62b5d950773681d8477e23813dc9ef001c60a33361",
+  "rgba-lossless-fast": "c7681a7453aad3e07284ba62b5d950773681d8477e23813dc9ef001c60a33361",
+  "rgba-q12": "b4e008790c704ad723546e5d191692678b5ab3fbae65d2198a01f23c6050edb6",
+  "rgba-q12-fast": "3098707f8e882845a313237fc4e61d9014b658460d11c3472d1739997d7cdd58",
+  "rgba-q12-realtime": "a1d51e0f5248731906a7963d935726ca1c8201ac8806c80b208204100d0444c7",
+  "rgba-q5-tuned": "574584e8816e0c2131385be5f59f3a78dabf67decaa71bcb48a768ce0de18e25"
+ }
+}

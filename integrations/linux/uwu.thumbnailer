@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=uwu-thumbnailer
+Exec=uwu-thumbnailer %i %o %s
+MimeType=image/x-uwu;

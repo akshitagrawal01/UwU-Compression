@@ -1,0 +1,24 @@
+{
+  "name": "uwu-image",
+  "version": "3.0.0",
+  "description": "WebAssembly decoder and encoder for .uwu images (lossy, lossless, transparency, packed JPEG)",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./encode": { "types": "./encode.d.ts", "default": "./encode.js" },
+    "./dist/*": "./dist/*"
+  },
+  "files": [
+    "index.js", "index.d.ts", "encode.js", "encode.d.ts", "png.js",
+    "dist/uwu_decoder.js", "dist/uwu_decoder.wasm", "dist/uwu_encoder.js", "dist/uwu_encoder.wasm",
+    "examples"
+  ],
+  "engines": { "node": ">=20" },
+  "sideEffects": false,
+  "scripts": { "test": "node --test test.mjs" },
+  "keywords": ["uwu", "image", "codec", "decoder", "webassembly", "wasm", "lossless"],
+  "repository": { "type": "git", "url": "git+https://github.com/akshitagrawal01/UwU-Compression.git", "directory": "wasm/npm" },
+  "license": "MIT"
+}

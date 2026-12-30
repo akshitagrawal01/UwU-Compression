@@ -1,0 +1,36 @@
+# Compiled binaries & build artifacts
+*.dll
+*.exe
+*.so
+*.dylib
+*.o
+*.obj
+*.a
+*.lib
+*.gcda
+*.gcno
+*.pdb
+build/
+release/
+cpp/pgo_data/
+windows_wic/codec_native.dll
+windows_wic/uwu_wic.dll
+windows_wic/uwu_view.exe
+windows_wic/uwu_converter.exe
+windows_wic/wic_selftest.exe
+
+# Python caches
+__pycache__/
+.ruff_cache/
+*.py[cod]
+*.nbc
+*.nbi
+
+# Editor / OS clutter
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Research, papers, photos and test data stay on the PC
+/research/
+/Test/

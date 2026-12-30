@@ -1,0 +1,41 @@
+// Icon, manifest and version information of every program here. build.ps1 passes APP_NAME and APP_FILE.
+#include <winver.h>
+#include "uwu_version.h"
+
+#ifndef IS_DLL
+1 ICON "uwu.ico"
+1 24 "uwu.manifest"
+#endif
+#ifdef PAYLOAD
+2 RCDATA PAYLOAD
+3 RCDATA "../LICENSE"
+#endif
+
+1 VERSIONINFO
+FILEVERSION UWU_VER_MAJOR,UWU_VER_MINOR,UWU_VER_PATCH,0
+PRODUCTVERSION UWU_VER_MAJOR,UWU_VER_MINOR,UWU_VER_PATCH,0
+FILEOS VOS_NT_WINDOWS32
+#ifdef IS_DLL
+FILETYPE VFT_DLL
+#else
+FILETYPE VFT_APP
+#endif
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "UwU-Compression contributors"
+      VALUE "ProductName", "UwU-Compression"
+      VALUE "FileDescription", APP_NAME
+      VALUE "OriginalFilename", APP_FILE
+      VALUE "FileVersion", UWU_VERSION
+      VALUE "ProductVersion", UWU_VERSION
+      VALUE "LegalCopyright", "MIT License"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

@@ -1,0 +1,48 @@
+# Builds the files of a release. Runs only when started by hand or when a version tag is pushed.
+#   by hand: the files are kept as artifacts of the workflow run
+#   tag:     they are also attached to a DRAFT release, which a person has to check and publish
+# Nothing is sent to PyPI, npm or a browser store. The Windows program zip is made on the developer's PC
+# (profile-guided build) and has to be added to the draft by hand.
+name: Release files
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  collect:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - run: cd files && sha256sum -- * | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: files
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: collect
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: files
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --notes "Draft, please check." files/*

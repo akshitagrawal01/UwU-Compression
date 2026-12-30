@@ -1,0 +1,157 @@
+# Builds and tests everything that can be shipped, and keeps the results as workflow artifacts.
+# Used by ci.yml and release.yml. It publishes nothing.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+
+jobs:
+  native:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64 GCC portable, os: ubuntu-24.04, cxx: g++, cc: gcc, arch: portable, fuzz: 100 }
+          - { name: Linux x86-64 GCC AVX2, os: ubuntu-24.04, cxx: g++, cc: gcc, arch: avx2, fuzz: 400 }
+          - { name: Linux x86-64 Clang AVX2, os: ubuntu-24.04, cxx: clang++, cc: clang, arch: avx2, fuzz: 50 }
+          - { name: Linux ARM64 GCC, os: ubuntu-24.04-arm, cxx: g++, cc: gcc, arch: portable, fuzz: 100 }
+          - { name: Linux ARM64 Clang, os: ubuntu-24.04-arm, cxx: clang++, cc: clang, arch: portable, fuzz: 50 }
+          - { name: macOS ARM64, os: macos-15, cxx: clang++, cc: clang, arch: portable, fuzz: 100 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install numpy pillow
+      - name: Build
+        env:
+          CXX: ${{ matrix.cxx }}
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake -S cpp -B build -DCODEC_ARCH=${{ matrix.arch }}
+          cmake --build build
+          cp build/codec_native.* build/codec_cli cpp/
+      - name: Same pixels and same files as every other platform
+        run: python packaging/golden.py
+      - name: Round trips and fuzzing
+        run: python test_cpp.py --fuzz ${{ matrix.fuzz }}
+
+  windows:
+    name: Windows x86-64 (build.ps1, wheel)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          release: false      # the copy that GitHub installs at C:\msys64, where build.ps1 looks for it
+          update: true
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-cmake
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install numpy pillow build
+      - name: Build
+        shell: pwsh
+        run: ./cpp/build.ps1
+      - run: python packaging/golden.py
+      - run: python test_cpp.py --fuzz 50
+      - name: Wheel
+        shell: pwsh
+        run: |
+          $env:PATH = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:PATH"
+          $env:CXX = "g++"; $env:CC = "gcc"; $env:CMAKE_GENERATOR = "Ninja"
+          python -m build --outdir packaging/out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -m venv wheel_test
+          wheel_test\Scripts\python -m pip install (Get-Item packaging\out\*.whl).FullName pillow
+          wheel_test\Scripts\python packaging\python\test_wheel.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows
+          path: |
+            packaging/out/*.whl
+            packaging/out/*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    name: Wheel ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install cibuildwheel
+      - run: python -m cibuildwheel --output-dir packaging/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: packaging/out/*.whl
+          if-no-files-found: error
+
+  web:
+    name: WebAssembly, npm package, browser extension
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 7.0.5
+          "$RUNNER_TEMP/emsdk/emsdk" activate 7.0.5
+          echo "$RUNNER_TEMP/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
+      - name: Build
+        shell: pwsh
+        run: ./wasm/build_wasm.ps1
+      - name: Test the package (same pixels as the native decoder)
+        working-directory: wasm/npm
+        run: npm test
+      - name: Browser extension
+        run: |
+          python3 packaging/build_extension.py
+          npx --yes web-ext@10 lint --self-hosted --warnings-as-errors --source-dir packaging/out/ext-firefox
+          (cd wasm/npm && npm pack --pack-destination ../../packaging/out)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: |
+            packaging/out/*.zip
+            packaging/out/*.tgz
+          if-no-files-found: error
+
+  linux-desktop:
+    name: Linux desktop (gdk-pixbuf loader, thumbnailer)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libgdk-pixbuf-2.0-dev libgdk-pixbuf2.0-bin shared-mime-info python3-pil
+      - run: |
+          cmake -S cpp -B build -DCODEC_ARCH=portable -DCODEC_BUILD_CLI=OFF -DCODEC_BUILD_LINUX_DESKTOP=ON \
+            -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build
+          cmake --build build --target test_loader
+      - run: python3 integrations/linux/test_desktop.py build/linux_desktop
+      - name: Install into a folder, as a package would
+        run: |
+          DESTDIR="$PWD/pkg" cmake --install build --component desktop
+          update-mime-database pkg/usr/share/mime
+          find pkg -name '*uwu*' | sort
+          test "$(find pkg -name '*uwu*' -type f | wc -l)" -ge 4
