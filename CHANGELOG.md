@@ -10,6 +10,7 @@ v3 uses a new file format. It does not open v1 or v2 files. v1.0.0 to v2.0.1 all
 - **JPEG packing (`LLJ2`):** new coder. Saves about 18 to 23% instead of 9 to 15%, and large files use several threads. On large photos packing and unpacking take about as long as with `LLJ1`.
 - **New abilities:** 9 to 16 bits (lossless), gray, HDR information, animation, tiles with region decoding, small previews, checking after encoding.
 - **Windows:** `UwU-Setup.exe` with uninstaller, new converter and viewer, transparency in thumbnails, right-click menu.
+- **PNG output:** new writer that uses all processor cores. Opening a lossy photo to PNG is about 6 times faster and the PNG is about 20% smaller.
 - **New icon** for the Windows programs, `.uwu` files, the browser extension and Linux.
 - **Other platforms:** new browser extension, npm package, Python wheel with a Pillow plugin, Linux thumbnailer in C++.
 - **One interface:** `cpp/uwu_any.h` for C, `encode()` and `decode()` for Python. The old functions are gone.

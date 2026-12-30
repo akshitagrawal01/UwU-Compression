@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -283,6 +284,76 @@ def limits():
           "bad encoder arguments")
 
 
+def read_png(blob):
+    """Strict PNG reader: checks every checksum. Pillow cuts 16-bit colour to 8 bits."""
+    assert blob[:8] == b"\x89PNG\r\n\x1a\n"
+    at, idat = 8, b""
+    while at < len(blob):
+        n, name = struct.unpack(">I4s", blob[at:at + 8])
+        data = blob[at + 8:at + 8 + n]
+        assert zlib.crc32(name + data) == struct.unpack(">I", blob[at + 8 + n:at + 12 + n])[0]
+        if name == b"IHDR":
+            w, h, depth, kind = struct.unpack(">IIBB", data[:10])
+        idat += data if name == b"IDAT" else b""
+        at += 12 + n
+    assert name == b"IEND"
+    z = zlib.decompressobj()
+    raw = z.decompress(idat)
+    nc = {0: 1, 4: 2, 2: 3, 6: 4}[kind]
+    bpp = nc * depth // 8
+    assert z.eof and not z.unused_data and len(raw) == h * (w * bpp + 1)
+    rows = np.frombuffer(raw, np.uint8).reshape(h, -1)
+    out = np.zeros((h + 1, w + 1, bpp), np.int32)
+    for y in range(h):
+        line, up, cur = rows[y, 1:].reshape(w, bpp).astype(np.int32), out[y], out[y + 1]
+        f = rows[y, 0]
+        if f == 0:
+            cur[1:] = line
+        elif f == 1:
+            cur[1:] = np.cumsum(line, 0) & 255
+        elif f == 2:
+            cur[1:] = (line + up[1:]) & 255
+        else:
+            for x in range(w):
+                a, b, c = cur[x], up[x + 1], up[x]
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                cur[x + 1] = (line[x] + ((a + b) // 2 if f == 3 else np.where((pa <= pb) & (pa <= pc), a, np.where(pb <= pc, b, c)))) & 255
+    px = out[1:, 1:].astype(np.uint8)
+    return px.reshape(h, w, nc) if depth == 8 else px.copy().view(">u2").astype(np.uint16).reshape(h, w, nc)
+
+
+def png_output():
+    exe = os.path.join(ROOT, "cpp", "codec_cli.exe" if os.name == "nt" else "codec_cli")
+    if not os.path.isfile(exe):
+        return
+    print("== PNG output")
+    p, s = photo(150, 200), screen(150, 200)
+    noise = np.random.default_rng(3).integers(0, 256, (150, 200, 3), np.uint8)
+    d = deep(60, 50, 4, 16)
+    cases = {"gray": p[:, :, :1], "gray + alpha": s[:, :, :2], "colour": p, "colour + alpha": np.dstack([s, p[:, :, 0]]),
+             "16-bit gray": d[:, :, :1], "16-bit colour": d[:, :, :3], "16-bit colour + alpha": d, "one pixel": p[:1, :1],
+             "one row": p[:1], "one column": p[:, :1], "flat": np.full((150, 200, 3), 7, np.uint8), "noise": noise}
+    with tempfile.TemporaryDirectory(prefix="uwu_png_") as tmp:
+        src, dst = os.path.join(tmp, "a.uwu"), os.path.join(tmp, "a.png")
+
+        def convert(img):
+            with open(src, "wb") as f:
+                f.write(C.encode(img, lossless=True))
+            subprocess.run([exe, "decode", src, dst], check=True, capture_output=True)
+            with open(dst, "rb") as f:
+                return f.read()
+
+        bad = [k for k, img in cases.items() if not np.array_equal(read_png(convert(img)), img)]
+        check(not bad, f"exact pixels for {len(cases)} kinds of picture {bad or ''}")
+        # several strips, with photo, text, noise and flat parts
+        big = np.vstack([np.tile(x, (4, 5, 1)) for x in (p, s, noise, cases["flat"], p)])
+        blob = convert(big)
+        with Image.open(dst) as im:
+            check(np.array_equal(np.array(im), big) and blob.count(b"IDAT") > 4, "a large picture in several strips")
+        Image.fromarray(big).save(dst, compress_level=6)
+        check(len(blob) < 1.05 * os.path.getsize(dst), f"size {len(blob)}, Pillow {os.path.getsize(dst)}")
+
+
 def cli():
     exe = os.path.join(ROOT, "cpp", "codec_cli.exe" if os.name == "nt" else "codec_cli")
     if not os.path.isfile(exe):
@@ -476,7 +547,7 @@ if __name__ == "__main__":
         sys.exit(0)
     count = int(sys.argv[sys.argv.index("--fuzz") + 1]) if "--fuzz" in sys.argv else 300
     t = time.time()
-    for test in (lossy, lossless, alpha, layouts, metadata, tiles, animations, previews, packed_jpeg, limits, golden, cli, small_stack):
+    for test in (lossy, lossless, alpha, layouts, metadata, tiles, animations, previews, packed_jpeg, limits, golden, cli, png_output, small_stack):
         test()
     fuzz(count)
     print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED'} in {time.time() - t:.0f}s")

@@ -146,7 +146,7 @@ An earlier run (3 photos, 5 rounds) had UwU v2.0.1 at `0.370` / `0.192`. With on
 | JPEG XL `-e 7` | `0.324` | `0.025` | `0.348` | `0.116` |
 | AVIF speed 4, 10-bit | – | – | `0.944` | `0.362` |
 
-PPM files are not compressed, so those columns show the codec itself. AVIF's tool cannot write PPM. Saving as PNG takes most of the time in the last column, and our PNG writer is slower than JPEG XL's. Every codec ran at one medium quality setting; the settings do not give exactly the same quality.
+PPM files are not compressed, so those columns show the codec itself. AVIF's tool cannot write PPM. Our times in the last column are from before the new PNG writer: on 3 other CLIC photos it cut lossy decoding to PNG from `0.274` to `0.045`, with JPEG XL at `0.131`. Every codec ran at one medium quality setting; the settings do not give exactly the same quality.
 
 The size comparison above was made before the last speed-up of the lossy encoder. Against that version, files are now about 0.2–0.5% larger at equal quality (median of 12 images), and about 1% with `--fast`.
 

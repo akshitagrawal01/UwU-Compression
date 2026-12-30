@@ -1,6 +1,7 @@
 // Command line tool: codec_cli --help
 #include "codec_any.hpp"
 #include "codec_box.hpp"
+#include "png_write.hpp"
 #include "uwu_version.h"
 
 #if defined(_MSC_VER)
@@ -218,30 +219,6 @@ struct Image {
     Image& operator=(const Image&) = delete;
 };
 
-void png_chunk(Bytes& f, const char* name, const Bytes& data) {
-    auto be = [&](uint32_t v) { for (int s = 24; s >= 0; s -= 8) f.push_back(uint8_t(v >> s)); };
-    be(uint32_t(data.size()));
-    const size_t at = f.size();
-    f.insert(f.end(), name, name + 4);
-    f.insert(f.end(), data.begin(), data.end());
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = at; i < f.size(); ++i) {
-        crc ^= f[i];
-        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (crc & 1 ? 0xEDB88320u : 0);
-    }
-    be(~crc);
-}
-
-Bytes deflate(const Bytes& raw) {
-    if (raw.size() > 0x7FFFFFFF) throw std::runtime_error("The image is too large for the PNG writer");
-    int n = 0;
-    unsigned char* z = stbi_zlib_compress(const_cast<unsigned char*>(raw.data()), int(raw.size()), &n, 8);
-    if (!z) throw std::bad_alloc();
-    Bytes out(z, z + n);
-    STBIW_FREE(z);
-    return out;
-}
-
 void save_png(const std::string& path, const uwu_image& im, const codec_box::File* meta) {
     const int bytes = im.bit_depth > 8 ? 2 : 1;
     const size_t bpp = size_t(im.channels) * size_t(bytes), row = size_t(im.width) * bpp;
@@ -249,64 +226,39 @@ void save_png(const std::string& path, const uwu_image& im, const codec_box::Fil
     Bytes f = {0x89, 'P', 'N', 'G', 13, 10, 26, 10}, head;
     for (int v : {im.width, im.height}) for (int s = 24; s >= 0; s -= 8) head.push_back(uint8_t(v >> s));
     head.insert(head.end(), {uint8_t(bytes * 8), TYPES[im.channels], 0, 0, 0});
-    png_chunk(f, "IHDR", head);
+    png::put_chunk(f, "IHDR", head);
     if (meta) {
         auto get = [&](const char* name) { const auto* c = meta->find(name); return c ? Bytes(c->v.data, c->v.data + c->v.size) : Bytes(); };
         Bytes b = get("cicp");
-        if (b.size() == 4) { b[2] = 0; png_chunk(f, "cICP", b); } // PNG pixels are RGB: matrix 0
+        if (b.size() == 4) { b[2] = 0; png::put_chunk(f, "cICP", b); } // PNG pixels are RGB: matrix 0
         b = get("mdcv");
-        if (b.size() == 24) { swap_fields(b, 8); png_chunk(f, "mDCV", b); }
+        if (b.size() == 24) { swap_fields(b, 8); png::put_chunk(f, "mDCV", b); }
         b = get("clli");
-        if (b.size() == 8) { swap_fields(b, 0); png_chunk(f, "cLLI", b); }
+        if (b.size() == 8) { swap_fields(b, 0); png::put_chunk(f, "cLLI", b); }
         b = get("iccp");
         if (!b.empty()) {
             Bytes z = {'i', 'c', 'c', 0, 0};
-            const Bytes d = deflate(b);
+            const Bytes d = png::zlib(b);
             z.insert(z.end(), d.begin(), d.end());
-            png_chunk(f, "iCCP", z);
+            png::put_chunk(f, "iCCP", z);
         }
         b = get("exif");
-        if (!b.empty()) png_chunk(f, "eXIf", b);
+        if (!b.empty()) png::put_chunk(f, "eXIf", b);
     }
     // 10-bit data is stretched to 16 bits; depths of 16 stay exact
     const uint32_t maxv = (1u << im.bit_depth) - 1;
-    Bytes cur(row), prev(row, 0), raw, best(row), line(row);
-    raw.reserve((row + 1) * size_t(im.height));
-    for (int y = 0; y < im.height; ++y) {
+    png::put_image(f, im.width, im.height, bpp, [&](int y, uint8_t* to) {
         const uint8_t* s = im.pixels + size_t(y) * size_t(im.stride);
-        if (bytes == 1) std::memcpy(cur.data(), s, row);
-        else for (size_t i = 0; i < row / 2; ++i) {
+        if (bytes == 1) { std::memcpy(to, s, row); return; }
+        for (size_t i = 0; i < row / 2; ++i) {
             uint16_t v;
             std::memcpy(&v, s + i * 2, 2);
             const uint32_t w = maxv == 65535 ? v : (uint32_t(v) * 65535u + maxv / 2) / maxv;
-            cur[i * 2] = uint8_t(w >> 8);
-            cur[i * 2 + 1] = uint8_t(w);
+            to[i * 2] = uint8_t(w >> 8);
+            to[i * 2 + 1] = uint8_t(w);
         }
-        uint64_t best_cost = UINT64_MAX;
-        int best_type = 0;
-        for (int t = 0; t < 5; ++t) {
-            uint64_t cost = 0;
-            for (size_t i = 0; i < row; ++i) {
-                const int a = i >= bpp ? cur[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
-                int p = 0;
-                if (t == 1) p = a;
-                else if (t == 2) p = b;
-                else if (t == 3) p = (a + b) / 2;
-                else if (t == 4) {
-                    const int q = a + b - c, pa = std::abs(q - a), pb = std::abs(q - b), pc = std::abs(q - c);
-                    p = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-                }
-                line[i] = uint8_t(cur[i] - p);
-                cost += uint64_t(std::abs(int(int8_t(line[i]))));
-            }
-            if (cost < best_cost) { best_cost = cost; best_type = t; best.swap(line); }
-        }
-        raw.push_back(uint8_t(best_type));
-        raw.insert(raw.end(), best.begin(), best.end());
-        prev.swap(cur);
-    }
-    png_chunk(f, "IDAT", deflate(raw));
-    png_chunk(f, "IEND", {});
+    });
+    png::put_chunk(f, "IEND", {});
     write_file(path, f);
 }
 
