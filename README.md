@@ -129,25 +129,24 @@ These are computed metrics. Nobody has compared the images in a controlled viewi
 
 ### Speed
 
-Seconds per megapixel on a 4-core / 8-thread laptop, 3 CLIC photos (2K), median of 5 rounds. Program start and file access are included. The PC had a light background load, so treat these as approximate.
+Seconds per megapixel on a 4-core / 8-thread laptop on mains power, 5 CLIC photos (2K), median of 7 rounds in shuffled order. Program start and file access are included. Other programs used about 10–25% of the processor during the test, so treat these as approximate.
 
 | Lossless, 8 threads | Encode | Decode |
 | :--- | :---: | :---: |
-| **UwU v3** | `0.105` | `0.085` |
-| **UwU v3 `--fast`** | `0.085` | `0.062` |
-| UwU v2.0.1 | `0.370` | `0.192` |
-| JPEG XL `-e 7` | `2.976` | `0.071` |
+| **UwU v3** | `0.106` | `0.089` |
+| **UwU v3 `--fast`** | `0.087` | `0.063` |
+| JPEG XL `-e 7` | `2.996` | `0.072` |
 
-With one thread the order is the same: v3 needs `0.363` / `0.275`, JPEG XL `-e 7` `3.449` / `0.295`.
+An earlier run (3 photos, 5 rounds) had UwU v2.0.1 at `0.370` / `0.192`. With one thread, v3 needed `0.363` / `0.275`, JPEG XL `-e 7` `3.449` / `0.295`.
 
-| Lossy, 8 threads | Encode |
-| :--- | :---: |
-| **UwU v3** | `0.158` |
-| **UwU v3 `--fast`** | `0.092` |
-| JPEG XL `-e 7` | `0.301` |
-| AVIF speed 4, 10-bit | `1.094` |
+| Lossy, 8 threads | Encode (PPM) | Decode (PPM) | Encode (PNG) | Decode (PNG) |
+| :--- | :---: | :---: | :---: | :---: |
+| **UwU v3** | `0.146` | `0.022` | `0.170` | `0.228` |
+| **UwU v3 `--fast`** | `0.088` | `0.023` | `0.115` | `0.225` |
+| JPEG XL `-e 7` | `0.324` | `0.025` | `0.348` | `0.116` |
+| AVIF speed 4, 10-bit | – | – | `0.944` | `0.362` |
 
-Lossy decoding to PPM: UwU v3 `0.022`, JPEG XL `0.024`. AVIF's tool cannot write PPM, so its decode time is not comparable here; for encoding it read PNG instead. The lossy times were measured on battery with other programs running.
+PPM files are not compressed, so those columns show the codec itself. AVIF's tool cannot write PPM. Saving as PNG takes most of the time in the last column, and our PNG writer is slower than JPEG XL's. Every codec ran at one medium quality setting; the settings do not give exactly the same quality.
 
 The size comparison above was made before the last speed-up of the lossy encoder. Against that version, files are now about 0.2–0.5% larger at equal quality (median of 12 images), and about 1% with `--fast`.
 
