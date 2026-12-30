@@ -313,7 +313,7 @@ struct Rows {
         }
         const uint16_t* a4 = pad(ex[c], 4);
         uint16_t* o4 = exN[c].data() + size_t(PAD) * 4;
-        for (size_t i = 0; i < size_t(W) * 4; ++i) o4[i] = uint16_t(2 * a4[i] + a4[i - 4] + a4[i + 4]);
+        for (ptrdiff_t i = 0; i < ptrdiff_t(W) * 4; ++i) o4[i] = uint16_t(2 * a4[i] + a4[i - 4] + a4[i + 4]);
         uint16_t* a = res(c, y);
         const uint16_t* b = res(c, y + 1); // still the row above y
         a[-1] = 0; a[W] = a[W - 1];

@@ -6,6 +6,7 @@
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,15 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(tmp, "loaders.cache"), "w", encoding="utf-8") as fh:
         fh.write(cache)
     env = dict(os.environ, GDK_PIXBUF_MODULE_FILE=os.path.join(tmp, "loaders.cache"))
+    # On Linux gdk-pixbuf asks the MIME database for the type of a file, so .uwu must be registered there.
+    if os.name != "nt":
+        mime = os.path.join(tmp, "share", "mime")
+        os.makedirs(os.path.join(mime, "packages"))
+        shutil.copy(os.path.join(ROOT, "integrations", "linux", "uwu-mime.xml"),
+                    os.path.join(mime, "packages", "uwu.xml"))
+        r = run("update-mime-database", mime)
+        check(r.returncode == 0, f"MIME type registered {r.stderr.strip()}")
+        env["XDG_DATA_HOME"] = os.path.join(tmp, "share")
 
     for name, want in golden.items():
         path = os.path.join(ROOT, "samples_uwu", name)
