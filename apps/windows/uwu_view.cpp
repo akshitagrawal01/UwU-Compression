@@ -1,5 +1,6 @@
 // UwU Viewer: shows .uwu images (and what Windows itself can read) with zoom, pan, fullscreen and "Save as".
-// Files are read and decoded on a background thread; the window stays responsive.
+// Files are read and decoded on background threads; the window stays responsive. The next and previous images
+// of the folder are prepared in advance, so that changing to them takes no time.
 #include "uwu_export.hpp"
 #include "uwu_ui.hpp"
 
@@ -11,36 +12,55 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 using namespace uwu;
 
 namespace {
 
 constexpr wchar_t kTitle[] = L"UwU Viewer";
-constexpr UINT WM_LOADED = WM_APP + 1, WM_FRAME = WM_APP + 2, WM_SAVED = WM_APP + 3;
+constexpr UINT WM_LOADED = WM_APP + 1, WM_FRAME = WM_APP + 2, WM_SAVED = WM_APP + 3, WM_FILES = WM_APP + 4;
 enum Id { ID_OPEN = 1, ID_PREV, ID_NEXT, ID_OUTZ, ID_INZ, ID_FIT, ID_ACTUAL, ID_SAVE, ID_INFO, ID_FULL, ID_BUTTONS_END, ID_FIRST, ID_LAST, ID_FOLDER, ID_CLOSE };
 
 // The image at half, quarter, ... size with premultiplied alpha, so that zooming out is fast and smooth.
 struct Level { int w = 0, h = 0; std::shared_ptr<uint8_t> px; };
-struct Image { Picture pic; std::vector<Level> small; };
-
-struct Loaded {
-    unsigned gen = 0;
-    std::wstring path, error;
-    std::shared_ptr<Image> img;
-    uint64_t bytes = 0;
-    std::vector<std::wstring> files;  // the folder's images, when it was scanned
+struct Image {  // without pic.px it is only the preview stored in the file: pic has the real size, small[0] the pixels
+    Picture pic;
+    std::vector<Level> small;
 };
+
+struct Stamp {  // tells whether a file changed since it was read
+    uint64_t size = 0, time = 0;
+    bool operator==(const Stamp&) const = default;
+};
+struct Entry {  // a file that was read, whether it worked or not
+    std::wstring path, error;
+    Stamp stamp;
+    std::shared_ptr<const Image> img;
+    std::shared_ptr<const Bytes> anim;  // the file itself, for animations
+    uint64_t memory() const {
+        if (!img) return 0;
+        uint64_t n = uint64_t(img->pic.stride()) * img->pic.h + img->pic.jpeg.size() + (anim ? anim->size() : 0);
+        for (auto& l : img->small) n += uint64_t(l.w) * l.h * 4;
+        return n;
+    }
+};
+using EntryPtr = std::shared_ptr<const Entry>;
+struct Loaded { unsigned gen = 0; EntryPtr entry; };
+struct Files { unsigned scan = 0; std::vector<std::wstring> list; };
 struct Saved { std::wstring note, error; };
 
 HWND g_wnd, g_btn[ID_BUTTONS_END], g_tip;
 HFONT g_icons;
-std::shared_ptr<Image> g_img;
+std::shared_ptr<const Image> g_img;
 std::wstring g_path, g_error;
 uint64_t g_bytes = 0;
 std::vector<std::wstring> g_files;
+int g_dir = 1;             // the direction the user is browsing in
+unsigned g_shownGen = 0;   // the request that g_img answers
 bool g_fit = true, g_drag = false, g_info = false, g_full = false, g_loading = false, g_slow = false, g_saving = false;
 double g_zoom = 1, g_cx = 0, g_cy = 0;  // g_cx, g_cy: image point shown in the middle of the window
 POINT g_dragAt{};
@@ -48,12 +68,41 @@ WINDOWPLACEMENT g_place{};
 
 // ---- loading ---------------------------------------------------------------------------------------------
 
-std::mutex g_lock;
+std::mutex g_lock;  // for everything up to the atomics
 std::condition_variable g_wake;
-std::wstring g_want;
-bool g_wantScan = false, g_haveWant = false;
-std::atomic<unsigned> g_gen{0};
+std::wstring g_want, g_scan;             // the file to show and the file whose folder is to be listed; empty: none
+std::deque<std::wstring> g_ahead;        // files to prepare when nothing else is going on
+std::vector<std::wstring> g_keep;        // files whose images stay in memory, most important first
+std::vector<EntryPtr> g_cache;
+std::vector<std::wstring> g_busy;        // files being decoded
+int g_showing = 0;                       // threads working on a file the user asked for
+bool g_preparing = false;                // a thread is working on g_ahead
+std::atomic<unsigned> g_gen{0}, g_scanGen{0};
 std::atomic<bool> g_framePending{false};
+
+template <int CH, bool Straight>
+void halve(const uint8_t* src, int w, int h, const Level& l, int from, int to) {
+    const size_t stride = size_t(w) * CH;
+    for (int y = from; y < to; ++y) {
+        const uint8_t* a = src + size_t(y) * 2 * stride;
+        const uint8_t* b = y * 2 + 1 < h ? a + stride : a;
+        uint8_t* d = l.px.get() + size_t(y) * l.w * 4;
+        for (int x = 0; x < l.w; ++x, a += 2 * CH, b += 2 * CH, d += 4) {
+            const int r = x * 2 + 1 < w ? CH : 0;
+            if constexpr (Straight) {
+                uint32_t s[4] = {2, 2, 2, 2};
+                for (const uint8_t* k : {a, a + r, b, b + r}) {
+                    for (int c = 0; c < 3; ++c) s[c] += (k[c] * k[3] + 127u) / 255;
+                    s[3] += k[3];
+                }
+                for (int c = 0; c < 4; ++c) d[c] = uint8_t(s[c] / 4);
+            } else {
+                for (int c = 0; c < CH; ++c) d[c] = uint8_t((a[c] + a[r + c] + b[c] + b[r + c] + 2u) / 4);
+                if constexpr (CH == 3) d[3] = 255;
+            }
+        }
+    }
+}
 
 void build_levels(Image& im) {
     im.small.clear();
@@ -66,26 +115,10 @@ void build_levels(Image& im) {
         l.h = (h + 1) / 2;
         l.px = alloc_px(uint64_t(l.w) * l.h * 4);
         if (!l.px) return;
-        const size_t stride = size_t(w) * ch;
-        const bool straight = im.small.empty() && ch == 4;
-        for (int y = 0; y < l.h; ++y) {
-            const uint8_t* a = src + size_t(y) * 2 * stride;
-            const uint8_t* b = y * 2 + 1 < h ? a + stride : a;
-            uint8_t* d = l.px.get() + size_t(y) * l.w * 4;
-            for (int x = 0; x < l.w; ++x, d += 4) {
-                const int x0 = x * 2 * ch, x1 = x * 2 + 1 < w ? x0 + ch : x0;
-                const uint8_t* q[4] = {a + x0, a + x1, b + x0, b + x1};
-                uint32_t s[4] = {2, 2, 2, 2};
-                for (auto* k : q) {
-                    const uint32_t al = ch == 4 ? k[3] : 255;
-                    for (int c = 0; c < 3; ++c) s[c] += straight ? (k[c] * al + 127) / 255 : k[c];
-                    s[3] += al;
-                }
-                for (int c = 0; c < 4; ++c) d[c] = uint8_t(s[c] / 4);
-            }
-        }
+        const auto fn = ch == 3 ? halve<3, false> : im.small.empty() ? halve<4, true> : halve<4, false>;
+        in_bands(l.h, uint64_t(w) * h, [&](int from, int to) { fn(src, w, h, l, from, to); });
         im.small.push_back(l);
-        src = im.small.back().px.get();
+        src = l.px.get();
         w = l.w;
         h = l.h;
         ch = 4;
@@ -95,20 +128,31 @@ void build_levels(Image& im) {
 // Screens are close to sRGB, so convert images that carry another profile (phone photos are often Display P3).
 void to_srgb(Picture& p) {
     if (!icc_is_rgb(p.meta.icc)) return;
-    ComPtr<IWICImagingFactory> fac;
-    ComPtr<IWICBitmap> bmp;
-    ComPtr<IWICColorContext> from, to;
-    ComPtr<IWICColorTransform> tr;
-    WICPixelFormatGUID pf = p.ch == 4 ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
-    const uint64_t size = uint64_t(p.stride()) * p.h;
-    if (size > 0xFFFFFFFFu) return;
-    auto out = alloc_px(size);
-    if (out && SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(fac.put()))) &&
-        SUCCEEDED(fac->CreateBitmapFromMemory(UINT(p.w), UINT(p.h), pf, UINT(p.stride()), UINT(size), p.px.get(), bmp.put())) &&
-        SUCCEEDED(fac->CreateColorContext(from.put())) && SUCCEEDED(from->InitializeFromMemory(p.meta.icc.data(), UINT(p.meta.icc.size()))) &&
-        SUCCEEDED(fac->CreateColorContext(to.put())) && SUCCEEDED(to->InitializeFromExifColorSpace(1)) &&
-        SUCCEEDED(fac->CreateColorTransformer(tr.put())) && SUCCEEDED(tr->Initialize(bmp.get(), from.get(), to.get(), pf)) &&
-        SUCCEEDED(tr->CopyPixels(nullptr, UINT(p.stride()), UINT(size), out.get()))) p.px = std::move(out);
+    const UINT stride = UINT(p.stride());
+    if (uint64_t(stride) * p.h > 0xFFFFFFFFu) return;
+    auto out = alloc_px(uint64_t(stride) * p.h);
+    if (!out) return;
+    std::atomic<bool> ok{true};
+    in_bands(p.h, uint64_t(p.w) * p.h, [&](int from, int to) {
+        const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            ComPtr<IWICImagingFactory> fac;
+            ComPtr<IWICBitmap> bmp;
+            ComPtr<IWICColorContext> src, dst;
+            ComPtr<IWICColorTransform> tr;
+            WICPixelFormatGUID pf = p.ch == 4 ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
+            const UINT rows = UINT(to - from), size = stride * rows;
+            uint8_t* const at = p.px.get() + size_t(from) * stride;
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(fac.put()))) ||
+                FAILED(fac->CreateBitmapFromMemory(UINT(p.w), rows, pf, stride, size, at, bmp.put())) ||
+                FAILED(fac->CreateColorContext(src.put())) || FAILED(src->InitializeFromMemory(p.meta.icc.data(), UINT(p.meta.icc.size()))) ||
+                FAILED(fac->CreateColorContext(dst.put())) || FAILED(dst->InitializeFromExifColorSpace(1)) ||
+                FAILED(fac->CreateColorTransformer(tr.put())) || FAILED(tr->Initialize(bmp.get(), src.get(), dst.get(), pf)) ||
+                FAILED(tr->CopyPixels(nullptr, stride, size, out.get() + size_t(from) * stride))) ok = false;
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+    });
+    if (ok) p.px = std::move(out);
 }
 
 bool viewable(const std::wstring& name, bool uwuOnly) {
@@ -167,75 +211,261 @@ void play(const Api& a, const Bytes& blob, unsigned gen, const Picture& first) {
     }
 }
 
-void load(const std::wstring& path, bool scan, unsigned gen) {
-    auto r = std::make_unique<Loaded>();
-    r->gen = gen;
-    r->path = path;
-    Bytes blob;
-    bool anim = false;
-    const Api* a = api();
-    if (read_file(path, blob, r->error)) {
-        r->bytes = blob.size();
-        auto im = std::make_shared<Image>();
-        HRESULT hr = S_OK;
-        if (is_uwu(blob.data(), blob.size()) || ext_of(path) == L".uwu") {
-            if (!a) r->error = L"codec_native.dll is missing or damaged, or this PC's processor is too old (AVX2 is needed).";
-            else hr = decode(*a, blob.data(), blob.size(), {}, im->pic, &r->error);
-        } else if (FAILED(hr = wic_decode(blob.data(), blob.size(), nullptr, im->pic))) r->error = L"Windows cannot read this image.";
-        else {
-            im->pic.fullW = im->pic.w;
-            im->pic.fullH = im->pic.h;
-        }
-        if (r->error.empty() && SUCCEEDED(hr)) {
-            anim = im->pic.frames > 1;
-            to_srgb(im->pic);
-            make_upright(im->pic);
-            build_levels(*im);
-            r->img = std::move(im);
-        }
-    }
-    if (scan) r->files = scan_folder(path);
-    const std::shared_ptr<Image> keep = r->img;
-    if (PostMessageW(g_wnd, WM_LOADED, scan, LPARAM(r.get()))) r.release();
-    if (anim && keep) play(*a, blob, gen, keep->pic);
+Stamp stamp_of(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!GetFileAttributesExW(lp(path).c_str(), GetFileExInfoStandard, &d)) return {};
+    return {uint64_t(d.nFileSizeHigh) << 32 | d.nFileSizeLow, uint64_t(d.ftLastWriteTime.dwHighDateTime) << 32 | d.ftLastWriteTime.dwLowDateTime};
 }
 
-void loader() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    for (;;) {
-        std::wstring path;
-        bool scan;
-        unsigned gen;
-        {
-            std::unique_lock<std::mutex> l(g_lock);
-            g_wake.wait(l, [] { return g_haveWant; });
-            path = g_want;
-            scan = g_wantScan;
-            gen = g_gen;
-            g_haveWant = g_wantScan = false;
+bool same_path(const std::wstring& a, const std::wstring& b) { return !_wcsicmp(a.c_str(), b.c_str()); }
+
+// Decodes a file completely.
+EntryPtr decode_file(const std::wstring& path, const Stamp& stamp, const std::shared_ptr<const Bytes>& blob) {
+    auto r = std::make_shared<Entry>();
+    r->path = path;
+    r->stamp = stamp;
+    const Api* a = api();
+    auto im = std::make_shared<Image>();
+    HRESULT hr = S_OK;
+    if (is_uwu(blob->data(), blob->size()) || ext_of(path) == L".uwu") {
+        if (!a) r->error = L"codec_native.dll is missing or damaged, or this PC's processor is too old (AVX2 is needed).";
+        else hr = decode(*a, blob->data(), blob->size(), {}, im->pic, &r->error);
+    } else if (FAILED(hr = wic_decode(blob->data(), blob->size(), nullptr, im->pic))) r->error = L"Windows cannot read this image.";
+    else {
+        im->pic.fullW = im->pic.w;
+        im->pic.fullH = im->pic.h;
+    }
+    if (r->error.empty() && SUCCEEDED(hr)) {
+        if (im->pic.frames > 1) r->anim = blob;
+        to_srgb(im->pic);
+        make_upright(im->pic);
+        build_levels(*im);
+        r->img = std::move(im);
+    }
+    return r;
+}
+
+// The small preview that large files contain, to have something to show while the image itself is decoded.
+EntryPtr preview_of(const std::wstring& path, const Stamp& stamp, const Bytes& blob) {
+    const Api* a = api();
+    Picture p;
+    uwu_image i{};
+    auto im = std::make_shared<Image>();
+    if (!a || !decode_preview(*a, blob.data(), blob.size(), p) || p.alpha || FAILED(describe(*a, blob.data(), blob.size(), im->pic, i))) return nullptr;
+    p.meta.icc = im->pic.meta.icc;
+    to_srgb(p);
+    if (!make_upright(p)) return nullptr;
+    Level l;
+    l.w = p.w;
+    l.h = p.h;
+    l.px = alloc_px(uint64_t(p.w) * p.h * 4);
+    if (!l.px) return nullptr;
+    for (size_t k = 0, n = size_t(p.w) * p.h; k < n; ++k) {
+        std::memcpy(l.px.get() + k * 4, p.px.get() + k * 3, 3);
+        l.px.get()[k * 4 + 3] = 255;
+    }
+    im->small.push_back(l);
+    im->pic.w = p.fullW;
+    im->pic.h = p.fullH;
+    auto r = std::make_shared<Entry>();
+    r->path = path;
+    r->stamp = stamp;
+    r->img = std::move(im);
+    return r;
+}
+
+uint64_t cache_limit() {  // images in memory may take a third of what is free, at most 1.5 GB
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? std::min<uint64_t>(m.ullAvailPhys / 3, 1536ULL << 20) : 256ULL << 20;
+}
+uint64_t cache_size() {
+    uint64_t n = 0;
+    for (auto& e : g_cache) n += e->memory();
+    return n;
+}
+
+EntryPtr cached(const std::wstring& path, const Stamp& stamp) {
+    for (auto& e : g_cache) if (e->stamp == stamp && same_path(e->path, path)) return e;
+    return nullptr;
+}
+
+// Drops images that are no longer near the shown one, and the least important ones when they take too much memory.
+void trim_cache() {
+    auto rank = [](const EntryPtr& e) {
+        size_t k = 0;
+        while (k < g_keep.size() && !same_path(g_keep[k], e->path)) ++k;
+        return k;
+    };
+    std::erase_if(g_cache, [&](auto& e) { return rank(e) == g_keep.size(); });
+    std::sort(g_cache.begin(), g_cache.end(), [&](auto& a, auto& b) { return rank(a) < rank(b); });
+    const uint64_t limit = cache_limit() + cache_size() / 3;  // what is cached already is not free any more
+    while (!g_cache.empty() && cache_size() > limit) g_cache.pop_back();
+}
+
+// Decodes a file, or waits for the thread that is doing it. Null when the user moved on before it started.
+EntryPtr fetch(const std::wstring& path, const Stamp& stamp, const std::shared_ptr<const Bytes>& blob, unsigned gen) {
+    {
+        std::unique_lock<std::mutex> l(g_lock);
+        for (;;) {
+            if (g_gen != gen) return nullptr;
+            if (auto e = cached(path, stamp)) return e;
+            const bool same = std::any_of(g_busy.begin(), g_busy.end(), [&](auto& b) { return same_path(b, path); });
+            if (!same && g_busy.size() < 2) break;  // one that is no longer needed may still be finishing
+            g_wake.wait(l);
         }
-        try { load(path, scan, gen); }
-        catch (...) {
-            auto* r = new Loaded;
-            r->gen = gen;
-            r->path = path;
-            r->error = L"Not enough memory for this image.";
-            PostMessageW(g_wnd, WM_LOADED, 0, LPARAM(r));
+        g_busy.push_back(path);
+    }
+    EntryPtr r;
+    try { r = decode_file(path, stamp, blob); }
+    catch (...) {}
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_busy.erase(std::find(g_busy.begin(), g_busy.end(), path));
+        if (r && r->img) {
+            std::erase_if(g_cache, [&](auto& e) { return same_path(e->path, path); });
+            g_cache.push_back(r);
+            trim_cache();
         }
     }
+    g_wake.notify_all();
+    if (r) return r;
+    auto bad = std::make_shared<Entry>();
+    bad->path = path;
+    bad->error = L"Not enough memory for this image.";
+    return bad;
+}
+
+std::shared_ptr<const Bytes> read_shared(const std::wstring& path, std::wstring& error) {
+    auto b = std::make_shared<Bytes>();
+    return read_file(path, *b, error) ? b : nullptr;
+}
+
+void post(const EntryPtr& e, unsigned gen) {
+    auto r = std::make_unique<Loaded>(Loaded{gen, e});
+    if (e && g_gen == gen && PostMessageW(g_wnd, WM_LOADED, 0, LPARAM(r.get()))) r.release();
+}
+
+EntryPtr show(const std::wstring& path, unsigned gen) {
+    const Stamp stamp = stamp_of(path);
+    EntryPtr e;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        e = cached(path, stamp);
+    }
+    if (!e) {
+        std::wstring error;
+        const auto blob = read_shared(path, error);
+        if (blob) {
+            if (g_gen == gen) post(preview_of(path, stamp, *blob), gen);
+            e = fetch(path, stamp, blob, gen);
+        } else {
+            auto bad = std::make_shared<Entry>();
+            bad->path = path;
+            bad->error = error;
+            e = bad;
+        }
+    }
+    post(e, gen);
+    return e;
+}
+
+void prepare(const std::wstring& path, unsigned gen) {
+    const Stamp stamp = stamp_of(path);
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        if (cached(path, stamp) || cache_size() > cache_limit()) return;
+    }
+    std::wstring error;
+    if (const auto blob = read_shared(path, error)) fetch(path, stamp, blob, gen);
+}
+
+// Several of these run, so that a new request never waits for an old one to finish.
+void worker() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);  // the codec's own threads stay normal
+    std::unique_lock<std::mutex> l(g_lock);
+    for (;;) {
+        g_wake.wait(l, [] { return !g_want.empty() || !g_scan.empty() || (!g_ahead.empty() && !g_preparing && g_busy.empty() && !g_showing); });
+        const unsigned gen = g_gen;
+        if (!g_want.empty()) {
+            const std::wstring path = std::exchange(g_want, {});
+            ++g_showing;
+            l.unlock();
+            EntryPtr e;
+            try { e = show(path, gen); }
+            catch (...) {
+                auto bad = std::make_shared<Entry>();
+                bad->path = path;
+                bad->error = L"Not enough memory for this image.";
+                post(bad, gen);
+            }
+            l.lock();
+            --g_showing;
+            g_wake.notify_all();
+            if (e && e->anim && e->img) {
+                l.unlock();
+                try { play(*api(), *e->anim, gen, e->img->pic); } catch (...) {}
+                l.lock();
+            }
+        } else if (!g_scan.empty()) {
+            const std::wstring path = std::exchange(g_scan, {});
+            const unsigned scan = g_scanGen;
+            l.unlock();
+            try {
+                auto f = std::make_unique<Files>(Files{scan, scan_folder(path)});
+                if (PostMessageW(g_wnd, WM_FILES, 0, LPARAM(f.get()))) f.release();
+            } catch (...) {}
+            l.lock();
+        } else {
+            g_preparing = true;
+            l.unlock();
+            Sleep(40);  // the shown image is drawn first
+            l.lock();
+            if (g_gen == gen && !g_showing && !g_ahead.empty()) {
+                const std::wstring path = std::exchange(g_ahead.front(), {});
+                g_ahead.pop_front();
+                l.unlock();
+                try { prepare(path, gen); } catch (...) {}
+                l.lock();
+            }
+            g_preparing = false;
+            g_wake.notify_all();
+        }
+    }
+}
+
+// Decides which images to have ready: the shown one, the next, the previous, and the one after the next.
+void plan_ahead() {
+    std::vector<std::wstring> keep{g_path};
+    const int n = int(g_files.size());
+    for (int i = 0; i < n; ++i) {
+        if (!same_path(g_files[size_t(i)], g_path)) continue;
+        for (int step : {g_dir, -g_dir, 2 * g_dir}) {
+            const std::wstring& f = g_files[size_t(((i + step) % n + n) % n)];
+            if (std::none_of(keep.begin(), keep.end(), [&](auto& k) { return same_path(k, f); })) keep.push_back(f);
+        }
+        break;
+    }
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_ahead.assign(keep.begin() + 1, keep.end());
+        g_keep = std::move(keep);
+        trim_cache();
+    }
+    g_wake.notify_all();
 }
 
 void open_file(const std::wstring& path, bool scan) {
-    {
-        std::lock_guard<std::mutex> l(g_lock);
-        g_want = full_path(path);
-        g_wantScan = g_wantScan || scan;  // a request that was not started yet is simply replaced
-        g_haveWant = true;
-        ++g_gen;
-    }
-    g_wake.notify_one();
     g_path = full_path(path);
     g_loading = true;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_want = g_path;  // a request that was not started yet is simply replaced
+        if (scan) { g_scan = g_path; ++g_scanGen; }
+        ++g_gen;
+    }
+    plan_ahead();  // also wakes the workers
     SetTimer(g_wnd, 1, 250, nullptr);  // "Loading" only appears when it takes a moment
 }
 
@@ -270,12 +500,13 @@ void render(uint32_t* out, int W, int H) {
     const Image& im = *g_img;
     const double z = zoom_now(), x0 = W / 2.0 - g_cx * z, y0 = H / 2.0 - g_cy * z;
     const double ox = std::round(x0), oy = std::round(y0);  // whole pixels keep 100% perfectly sharp
-    int lev = 0;
-    for (double k = z; k <= 0.5 && lev < int(im.small.size()); k *= 2) ++lev;
+    const bool preview = !im.pic.px;
+    int lev = preview;
+    for (double k = z; !preview && k <= 0.5 && lev < int(im.small.size()); k *= 2) ++lev;
     const uint8_t* src = lev ? im.small[size_t(lev) - 1].px.get() : im.pic.px.get();
     const int sw = lev ? im.small[size_t(lev) - 1].w : im.pic.w, sh = lev ? im.small[size_t(lev) - 1].h : im.pic.h, ch = lev ? 4 : im.pic.ch;
     const double fx = double(sw) / (im.pic.w * z), fy = double(sh) / (im.pic.h * z);
-    const bool nearest = z >= 3 || (lev == 0 && z == 1), straight = lev == 0 && ch == 4;
+    const bool nearest = (z >= 3 && !preview) || (lev == 0 && z == 1), straight = lev == 0 && ch == 4;
     const int left = std::max(0, int(ox)), right = std::min(W, int(std::ceil(ox + im.pic.w * z)));
     const int top = std::max(0, int(oy)), bottom = std::min(H, int(std::ceil(oy + im.pic.h * z)));
     const COLORREF bg = ui::t.dark || g_full ? RGB(24, 24, 24) : RGB(238, 238, 238);
@@ -316,7 +547,12 @@ void render(uint32_t* out, int W, int H) {
     };
     const int n = std::clamp(int(std::thread::hardware_concurrency()) / 2, 1, 6);
     std::vector<std::thread> th;
-    for (int i = 1; i < n; ++i) th.emplace_back(rows, H * i / n, H * (i + 1) / n);
+    for (int i = 1; i < n; ++i) {
+        th.emplace_back([&rows, H, n, i] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            rows(H * i / n, H * (i + 1) / n);
+        });
+    }
     rows(0, H / n);
     for (auto& t : th) t.join();
 }
@@ -467,6 +703,7 @@ void go(int step, int absolute = -1) {
     const int n = int(g_files.size());
     int k = 0;
     for (int i = 0; i < n; ++i) if (!_wcsicmp(g_files[size_t(i)].c_str(), g_path.c_str())) k = i;
+    g_dir = absolute == 0 || (absolute < 0 && step > 0) ? 1 : -1;
     k = absolute >= 0 ? std::min(absolute, n - 1) : (k + step + n) % n;
     open_file(g_files[size_t(k)], false);
 }
@@ -682,16 +919,30 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COMMAND: command(LOWORD(w)); return 0;
     case WM_LOADED: {
-        std::unique_ptr<Loaded> r(reinterpret_cast<Loaded*>(l));
-        if (w) g_files = std::move(r->files);
+        const std::unique_ptr<Loaded> r(reinterpret_cast<Loaded*>(l));
         if (r->gen != g_gen) return 0;  // the user already moved on
-        KillTimer(h, 1);
-        g_loading = g_slow = false;
-        g_path = r->path;
-        g_error = r->error;
-        g_bytes = r->bytes;
-        g_img = std::move(r->img);
-        g_fit = true;
+        const Entry& e = *r->entry;
+        const bool preview = e.img && !e.img->pic.px;
+        if (!preview) {
+            KillTimer(h, 1);
+            g_loading = g_slow = false;
+        }
+        // The complete image replaces its preview without a jump.
+        const bool stay = g_shownGen == r->gen && g_img && e.img && g_img->pic.w == e.img->pic.w && g_img->pic.h == e.img->pic.h;
+        g_shownGen = r->gen;
+        g_path = e.path;
+        g_error = e.error;
+        g_bytes = e.stamp.size;
+        g_img = e.img;
+        if (!stay) g_fit = true;
+        update_ui();
+        return 0;
+    }
+    case WM_FILES: {
+        const std::unique_ptr<Files> r(reinterpret_cast<Files*>(l));
+        if (r->scan != g_scanGen) return 0;
+        g_files = std::move(r->list);
+        plan_ahead();
         update_ui();
         return 0;
     }
@@ -790,7 +1041,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     if (!ui::main_window(L"UwuViewerWnd", kTitle, wnd_proc, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 1100, 760)) return 1;
-    std::thread(loader).detach();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);  // drawing goes before preparing other images
+    for (int i = 0; i < 4; ++i) std::thread(worker).detach();
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc >= 2) open_file(argv[1], true);
@@ -800,5 +1052,5 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int show) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    ExitProcess(0);  // the loader may be in the middle of a large image; there is nothing left to save
+    ExitProcess(0);  // a worker may be in the middle of a large image; there is nothing left to save
 }

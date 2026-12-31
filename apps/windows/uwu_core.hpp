@@ -24,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "uwu_any.h"  // from cpp/
@@ -387,31 +388,46 @@ inline HRESULT wic_decode(const uint8_t* data, size_t len, const CLSID* clsid, P
     return conv->CopyPixels(nullptr, UINT(pic.stride()), UINT(total), pic.px.get());
 }
 
+// Calls fn(from, to) for all of 0..n, on several threads when there is enough work (counted in pixels).
+template <typename Fn>
+inline void in_bands(int n, uint64_t pixels, const Fn& fn) {
+    const int k = pixels < 500000 ? 1 : int(std::clamp<int64_t>(std::thread::hardware_concurrency(), 1, std::clamp(n, 1, 16)));
+    std::vector<std::thread> th;
+    int i = 1;
+    try { for (th.reserve(size_t(k)); i < k; ++i) th.emplace_back([&fn, n, k, i] { fn(int(int64_t(n) * i / k), int(int64_t(n) * (i + 1) / k)); }); }
+    catch (...) {}  // no more threads: the rest is done here
+    fn(0, n / k);
+    if (i < k) fn(int(int64_t(n) * i / k), n);
+    for (auto& t : th) t.join();
+}
+
+template <int C>
+inline void copy_turned(const uint8_t* s0, ptrdiff_t dx, ptrdiff_t dy, uint8_t* out, int W, int from, int to) {
+    for (int y0 = from; y0 < to; y0 += 32)  // small squares keep both sides in the cache
+        for (int x0 = 0; x0 < W; x0 += 32)
+            for (int y = y0, y1 = std::min(to, y0 + 32), x1 = std::min(W, x0 + 32); y < y1; ++y) {
+                const uint8_t* s = s0 + y * dy + x0 * dx;
+                uint8_t* d = out + (size_t(y) * W + x0) * C;
+                for (int x = x0; x < x1; ++x, s += dx, d += C) std::memcpy(d, s, C);
+            }
+}
+
 // Bakes the EXIF orientation into the pixels.
 inline bool make_upright(Picture& p) {
     const int o = p.orientation;
     if (o < 2 || o > 8 || !p.px) return true;
     const bool swap = o >= 5;
-    const int W = swap ? p.h : p.w, H = swap ? p.w : p.h, c = p.ch;
-    auto out = alloc_px(uint64_t(W) * H * c);
+    const int W = swap ? p.h : p.w, H = swap ? p.w : p.h;
+    auto out = alloc_px(uint64_t(W) * H * p.ch);
     if (!out) return false;
-    for (int y = 0; y < p.h; ++y) {
-        const uint8_t* s = p.px.get() + size_t(y) * p.stride();
-        for (int x = 0; x < p.w; ++x, s += c) {
-            int X = x, Y = y;
-            switch (o) {
-            case 2: X = p.w - 1 - x; break;
-            case 3: X = p.w - 1 - x; Y = p.h - 1 - y; break;
-            case 4: Y = p.h - 1 - y; break;
-            case 5: X = y; Y = x; break;
-            case 6: X = p.h - 1 - y; Y = x; break;
-            case 7: X = p.h - 1 - y; Y = p.w - 1 - x; break;
-            case 8: X = y; Y = p.w - 1 - x; break;
-            }
-            uint8_t* d = out.get() + (size_t(Y) * W + X) * c;
-            for (int k = 0; k < c; ++k) d[k] = s[k];
-        }
-    }
+    const bool fromRight = o == 2 || o == 3 || o == 7 || o == 8, fromBottom = o == 3 || o == 4 || o == 6 || o == 7;
+    const ptrdiff_t sx = fromRight ? -p.ch : p.ch, sy = fromBottom ? -ptrdiff_t(p.stride()) : ptrdiff_t(p.stride());
+    const uint8_t* s0 = p.px.get() + (fromRight ? size_t(p.w - 1) * p.ch : 0) + (fromBottom ? size_t(p.h - 1) * p.stride() : 0);
+    const ptrdiff_t dx = swap ? sy : sx, dy = swap ? sx : sy;
+    in_bands(H, uint64_t(W) * H, [&](int from, int to) {
+        if (p.ch == 4) copy_turned<4>(s0, dx, dy, out.get(), W, from, to);
+        else copy_turned<3>(s0, dx, dy, out.get(), W, from, to);
+    });
     p.px = std::move(out);
     p.w = W;
     p.h = H;
@@ -430,11 +446,11 @@ struct DecodeOptions {
     bool pixels = true;    // false: packed JPEGs come back as `jpeg` only
 };
 
-// Opens any .uwu file held in memory.
-inline HRESULT decode(const Api& a, const uint8_t* blob, size_t len, const DecodeOptions& opt, Picture& pic, std::wstring* err = nullptr) {
+// Everything about a .uwu file except its pixels. `i` gets the codec's own description.
+inline HRESULT describe(const Api& a, const uint8_t* blob, size_t len, Picture& pic, uwu_image& i, std::wstring* err = nullptr) {
     pic = Picture{};
     if (!is_uwu(blob, len)) return fail(err, WINCODEC_ERR_BADHEADER, L"This is not a .uwu image, or it was made by an incompatible version.");
-    uwu_image i{};
+    i = uwu_image{};
     i.struct_size = sizeof(i);
     if (a.info(blob, len, &i) != 0) return fail(err, WINCODEC_ERR_BADIMAGE, a.error());
     pic.fullW = i.full_width ? i.full_width : i.width;
@@ -448,7 +464,13 @@ inline HRESULT decode(const Api& a, const uint8_t* blob, size_t len, const Decod
     if (i.flags & UWU_HAS_XMP) pic.meta.xmp = chunk(a, blob, len, "xmp ");
     if (i.flags & UWU_HAS_ICC) pic.meta.icc = chunk(a, blob, len, "iccp");
     if (i.flags & UWU_HAS_CICP) pic.meta.cicp.assign(i.cicp, i.cicp + 4);
+    return S_OK;
+}
 
+// Opens any .uwu file held in memory.
+inline HRESULT decode(const Api& a, const uint8_t* blob, size_t len, const DecodeOptions& opt, Picture& pic, std::wstring* err = nullptr) {
+    uwu_image i{};
+    if (const HRESULT hr = describe(a, blob, len, pic, i, err); FAILED(hr)) return hr;
     uwu_image o{};
     o.struct_size = sizeof(o);
     const uint32_t flags = opt.preview ? UWU_DECODE_UNTRUSTED : 0;
