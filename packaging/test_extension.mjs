@@ -26,6 +26,12 @@ const pixels = new Uint8ClampedArray(W * H * 4);
 for (let i = 0; i < W * H; i++) pixels.set([(i % W) * 4, ((i / W) | 0) * 5, 90, i % W < 32 ? 255 : (i % W) * 2], i * 4);
 const alpha = await encode({ width: W, height: H, data: pixels }, { lossless: true });
 const small = await encode({ width: 10, height: 10, data: new Uint8ClampedArray(400).fill(255) }, { lossless: true });
+// Large enough to be decoded by several workers. Both sides use the same formula.
+const LW = 1500, LH = 1200;
+const largeValue = '(i) => i % 4 === 3 ? 255 : ((i >> 6) & 127) + ((Math.imul(i, 0x9E3779B1) >>> 13) & 31)';
+const value = new Function(`return ${largeValue}`)();
+const large = await encode({ width: LW, height: LH, data: Uint8ClampedArray.from({ length: LW * LH * 4 }, (_, i) => value(i)) },
+  { lossless: true });
 const damaged = alpha.slice(0, alpha.length >> 1);
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 
@@ -41,11 +47,13 @@ const routes = {
     <img id="missing" src="/missing.png">
     <img id="damaged" src="/damaged.uwu">
     <img id="changes" src="/small.uwu">
+    <img id="large" src="/large.uwu" style="width:60px">
     <div style="height:6000px"></div><img id="far" src="/a.uwu?far">`)],
   '/csp': ['text/html', page('<img id="plain" class="c" src="/a.uwu">'),
     { 'Content-Security-Policy': "img-src 'self'; script-src 'none'; frame-src 'none'; worker-src 'none'" }],
   '/a.uwu': ['image/x-uwu', alpha],
   '/small.uwu': ['image/x-uwu', small],
+  '/large.uwu': ['image/x-uwu', large],
   '/damaged.uwu': ['image/x-uwu', damaged],
   '/no-extension': ['application/octet-stream', alpha],
   '/ok.png': ['image/png', png],
@@ -199,6 +207,14 @@ try {
     check(`${id} is shown`, got && got[0] === 'done' && got[1] === width, got);
   }
   check('pixels and transparency are exact', samePixels(await browser.evaluate(readPixels('#plain'))));
+  const big = await until(ended('large'));
+  check('large image is shown', big && big[0] === 'done' && big[1] === LW, big);
+  check('its pixels are exact', await browser.evaluate(`(() => {
+    const c = document.createElement('canvas'); c.width = ${LW}; c.height = ${LH};
+    const g = c.getContext('2d'); g.drawImage(document.getElementById('large'), 0, 0);
+    const value = ${largeValue};
+    return g.getImageData(0, 0, ${LW}, ${LH}).data.every((v, i) => v === value(i));
+  })()`));
   const bad = await until(ended('damaged'));
   check('damaged file gives an error', bad && bad[0] === 'error', bad);
   await until(ended('changes'));

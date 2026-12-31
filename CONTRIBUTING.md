@@ -52,4 +52,4 @@ py -3.12 .\test_cpp.py --fuzz 400
 
 ## Patent & Standards Review Note
 
-The lossy `V6` codec includes independent C++20 implementations of concepts inspired by modern video/image coding standards (for example `ALF`, `BT`, `DST-VII`/`MTS`, `WPP`). Some of these may overlap active patent pools; the lossless codecs and the container appear to have lower exposure, apart from the rANS coder in `LLF6`. Please review [docs/PATENT_REVIEW.md](docs/PATENT_REVIEW.md) before proposing new standard-derived coding tools or commercial/royalty-free claims. (That document is a technical inventory, not legal advice.)
+The lossy `V6` codec includes independent C++20 implementations of concepts inspired by modern video/image coding standards (for example `ALF`, `BT`, `DST-VII`/`MTS`, `WPP`). Some of these may overlap active patent pools; the lossless codecs and the container appear to have lower exposure, apart from the rANS coder in `LLF7`. Please review [docs/PATENT_REVIEW.md](docs/PATENT_REVIEW.md) before proposing new standard-derived coding tools or commercial/royalty-free claims. (That document is a technical inventory, not legal advice.)

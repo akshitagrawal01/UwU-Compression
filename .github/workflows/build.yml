@@ -129,6 +129,10 @@ jobs:
           python3 packaging/build_extension.py
           npx --yes web-ext@10 lint --self-hosted --warnings-as-errors --source-dir packaging/out/ext-firefox
           (cd wasm/npm && npm pack --pack-destination ../../packaging/out)
+      - name: Extension in Chrome
+        run: node packaging/test_extension.mjs chrome "$(command -v google-chrome)"
+      - name: Extension in Firefox
+        run: node packaging/test_extension.mjs firefox "$(command -v firefox)"
       - uses: actions/upload-artifact@v4
         with:
           name: web

@@ -83,9 +83,9 @@ Bytes read_file(const std::string& path) {
     return b;
 }
 
-void write_file(const std::string& path, const uint8_t* p, size_t n) {
+void write_file(const std::string& path, const uint8_t* p, size_t n, const std::string& head = {}) {
     std::ofstream f(file_path(path), std::ios::binary);
-    if (!f || (n && !f.write(reinterpret_cast<const char*>(p), std::streamsize(n))) || !f.flush())
+    if (!f || !f.write(head.data(), std::streamsize(head.size())) || (n && !f.write(reinterpret_cast<const char*>(p), std::streamsize(n))) || !f.flush())
         throw std::runtime_error("Cannot write " + path);
 }
 void write_file(const std::string& path, const Bytes& b) { write_file(path, b.data(), b.size()); }
@@ -281,8 +281,9 @@ void save_picture(const std::string& path, const uwu_image& im, const codec_box:
     if (ext == ".ppm" || ext == ".pgm") {
         const std::string head = (im.channels == 3 ? "P6\n" : "P5\n") + std::to_string(im.width) + " " + std::to_string(im.height) + "\n" +
                                  std::to_string((1 << im.bit_depth) - 1) + "\n";
-        Bytes f(head.begin(), head.end());
         const size_t step = im.channels == 2 ? 2 : 1, n = size_t(im.width) * size_t(im.height) * size_t(im.channels);
+        if (im.bit_depth == 8 && step == 1) return write_file(path, im.pixels, n, head);
+        Bytes f(head.begin(), head.end());
         for (size_t i = 0; i < n; i += step) { // gray+alpha: the alpha is dropped
             if (im.bit_depth == 8) { f.push_back(im.pixels[i]); continue; }
             uint16_t v;
@@ -454,7 +455,7 @@ void cmd_decode(const Args& a, bool region) {
         codec_any::decode(f.data(), f.size(), a.frame, 0, flags, im.i);
     }
     const double dt = seconds_since(t);
-    const auto meta = codec_box::parse(f.data(), f.size());
+    const auto meta = codec_box::parse(f.data(), f.size(), false); // decode() has checked it
     save_picture(a.plain[1], im.i, &meta);
     std::cout << "Decoded " << im.i.width << "x" << im.i.height << "x" << im.i.channels << " " << im.i.bit_depth << "-bit in " << dt << " s\n";
 }

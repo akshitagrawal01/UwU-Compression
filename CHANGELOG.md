@@ -5,14 +5,16 @@ v3 uses a new file format. It does not open v1 or v2 files. v1.0.0 to v2.0.1 all
 ## v3.0.0
 
 - **New format:** every file starts with `UWU1` and holds named chunks. The old formats and their code are gone; old files are refused with a clear message.
-- **Lossless (`LLF6`):** new photo codec, smaller and several times faster to decode than v2.
+- **Lossless (`LLF7`):** new photo codec, smaller and several times faster than v2. It codes 16 rows at once, and it recognises pictures that were once JPEG files, which makes them much smaller than other lossless formats do.
 - **Lossy (`V6F4`):** tuned for how images look (texture-aware quantization). `--psnr` gives the lowest pixel error instead. Rewritten in single precision: opens and saves faster and needs less memory for decoding. The tools `MRL`, `TIMD` and `ITMP` were removed.
-- **JPEG packing (`LLJ2`):** new coder. Saves about 18 to 23% instead of 9 to 15%, and large files use several threads. On large photos packing and unpacking take about as long as with `LLJ1`.
+- **JPEG packing (`LLJ3`):** new coder, smaller and much faster than v2; it uses several threads for large files. Progressive JPEGs up to 256 megapixels (4:4:4), and those with unusual runs of empty blocks, are now packed too.
 - **New abilities:** 9 to 16 bits (lossless), gray, HDR information, animation, tiles with region decoding, small previews, checking after encoding.
 - **Windows:** `UwU-Setup.exe` with uninstaller, new converter and viewer, transparency in thumbnails, right-click menu.
 - **PNG output:** new writer that uses all processor cores. Opening a lossy photo to PNG is about 6 times faster and the PNG is about 20% smaller.
 - **New icon** for the Windows programs, `.uwu` files, the browser extension and Linux.
 - **Other platforms:** new browser extension, npm package, Python wheel with a Pillow plugin, Linux thumbnailer in C++.
+- **Phones, ARM and older PCs:** the lossless codec has its own fast code for ARM (NEON), PCs without AVX2 (SSE2) and browsers. In browsers, large lossless pictures are decoded on several cores.
+- **Damage is noticed:** every part of a file has a checksum, so a damaged file gives an error instead of a wrong picture.
 - **One interface:** `cpp/uwu_any.h` for C, `encode()` and `decode()` for Python. The old functions are gone.
 - **Same output everywhere:** lossless files no longer depend on the number of processor cores.
 

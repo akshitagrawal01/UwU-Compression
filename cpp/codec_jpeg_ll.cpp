@@ -4,16 +4,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
 namespace codec_jpeg_ll {
 namespace {
 
-constexpr uint8_t MAGIC[4] = {'L', 'L', 'J', '2'};
+constexpr uint8_t MAGIC[4] = {'L', 'L', 'J', '3'};
 
 inline void put_u32(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(uint8_t(v & 0xFF));
@@ -108,7 +114,7 @@ struct SafeRCDec {
 
     inline uint8_t next_byte() {
         if (ptr < end) return *ptr++;
-        if (++eof_reads > 32) throw std::runtime_error("LLJ2 range coder EOF overrun");
+        if (++eof_reads > 32) throw std::runtime_error("LLJ3 range coder EOF overrun");
         return 0;
     }
 
@@ -247,23 +253,23 @@ void compress_aux(const uint8_t* data, uint32_t len, std::vector<uint8_t>& out) 
 }
 
 void decompress_aux(const uint8_t*& p, const uint8_t* end, std::vector<uint8_t>& out) {
-    if (end - p < 4) throw std::runtime_error("LLJ2 truncated aux header");
+    if (end - p < 4) throw std::runtime_error("LLJ3 truncated aux header");
     uint32_t raw_len = get_u32(p); p += 4;
-    if (raw_len > MAX_JPG_BYTES) throw std::runtime_error("LLJ2 aux size out of range");
+    if (raw_len > MAX_JPG_BYTES) throw std::runtime_error("LLJ3 aux size out of range");
     out.clear();
     if (raw_len == 0) return;
-    if (end - p < 1) throw std::runtime_error("LLJ2 truncated aux mode");
+    if (end - p < 1) throw std::runtime_error("LLJ3 truncated aux mode");
     uint8_t flag = *p++;
     if (flag == 0) {
-        if (size_t(end - p) < raw_len) throw std::runtime_error("LLJ2 truncated raw aux");
+        if (size_t(end - p) < raw_len) throw std::runtime_error("LLJ3 truncated raw aux");
         out.assign(p, p + raw_len);
         p += raw_len;
         return;
     }
-    if (flag != 1 || end - p < 4) throw std::runtime_error("LLJ2 invalid aux mode");
+    if (flag != 1 || end - p < 4) throw std::runtime_error("LLJ3 invalid aux mode");
     uint32_t rc_len = get_u32(p); p += 4;
-    if (rc_len == 0) throw std::runtime_error("LLJ2 empty compressed aux");
-    if (size_t(end - p) < rc_len) throw std::runtime_error("LLJ2 truncated compressed aux");
+    if (rc_len == 0) throw std::runtime_error("LLJ3 empty compressed aux");
+    if (size_t(end - p) < rc_len) throw std::runtime_error("LLJ3 truncated compressed aux");
 
     SafeRCDec rc;
     rc.init(p, rc_len);
@@ -295,12 +301,12 @@ void decompress_aux(const uint8_t*& p, const uint8_t* end, std::vector<uint8_t>&
             int nb = 0;
             while (rc.dec_bit(m_runlen[std::min(nb, 31)]) == 1) {
                 ++nb;
-                if (nb > 22) throw std::runtime_error("LLJ2 invalid aux run length");
+                if (nb > 22) throw std::runtime_error("LLJ3 invalid aux run length");
             }
             uint32_t rem = (nb > 0) ? rc.dec_bypass_bits(nb) : 0;
             uint32_t rr = ((1U << nb) | rem) - 1U;
             uint32_t r = rr + 6;
-            if (out.size() + r > raw_len) throw std::runtime_error("LLJ2 aux run overrun");
+            if (out.size() + r > raw_len) throw std::runtime_error("LLJ3 aux run overrun");
             out.insert(out.end(), r, val);
             prev = val;
         }
@@ -320,6 +326,10 @@ struct HuffTable {
     int num_syms = 0;
     // Quick 10-bit lookup: >=0 => (len << 8) | sym; -1 => fallback to 16-bit loop
     int16_t fast_lut[1024]{};
+    // The next 11 bits of an AC scan: value, bits used (0: use decode_huff), zeros before it (64: end of block)
+    static constexpr int AC_BITS = 11;
+    struct Ac { int16_t value; uint8_t bits, run; };
+    std::vector<Ac> ac_lut;
 
     // Exact inverse encoding table
     uint16_t enc_code[256]{};
@@ -366,6 +376,34 @@ struct HuffTable {
         valid = true;
         return true;
     }
+
+    void build_ac_lut() {
+        ac_lut.assign(size_t(1) << AC_BITS, Ac{});
+        for (int w = 0; w < 1 << AC_BITS; ++w) {
+            const int fast = fast_lut[w >> (AC_BITS - 10)];
+            if (fast < 0) continue;
+            const int l = fast >> 8, run = fast >> 4 & 15, size = fast & 15;
+            if ((fast & 0xFF) == 0) ac_lut[size_t(w)] = {0, uint8_t(l), 64};
+            if (size == 0 || size > 10 || l + size > AC_BITS) continue;
+            const int v = w >> (AC_BITS - l - size) & ((1 << size) - 1);
+            ac_lut[size_t(w)] = {int16_t(v < 1 << (size - 1) ? v - (1 << size) + 1 : v), uint8_t(l + size), uint8_t(run)};
+        }
+    }
+};
+
+constexpr uint64_t MAX_BLOCKS = 12000000; // 256 megapixels in three full planes
+
+// All zero at first. The system clears the memory page by page on first use, so the threads share that work.
+class Coefs {
+    struct Free { void operator()(int16_t* p) const { std::free(p); } };
+    std::unique_ptr<int16_t[], Free> p;
+public:
+    void clear_to(size_t blocks) {
+        p.reset(static_cast<int16_t*>(std::calloc(std::max<size_t>(blocks, 1), 64 * sizeof(int16_t))));
+        if (!p) throw std::bad_alloc();
+    }
+    int16_t* data() const { return p.get(); }
+    int16_t& operator[](size_t i) const { return p[i]; }
 };
 
 struct CompInfo {
@@ -380,7 +418,6 @@ struct CompInfo {
 };
 
 struct ParsedJpg {
-    bool supported = false;
     uint8_t sof_marker = 0;
     int H = 0, W = 0;
     int nf = 0;
@@ -392,10 +429,8 @@ struct ParsedJpg {
     HuffTable ac_tab[4]{};
     size_t ecs_start = 0;
     size_t ecs_end = 0;
-    // Per component raster blocks [bh * bw * 64]
-    std::vector<int16_t> coefs[4];
-    // Verify buffer: reconstructed ECS pad diff positions/bytes if encoder used non-0xFF padding
-    std::vector<std::pair<uint32_t, uint8_t>> pad_fixes;
+    // Per component raster blocks [bh * bw * 64], zigzag order inside
+    Coefs coefs[4];
 };
 
 struct JpgBitReader {
@@ -480,9 +515,8 @@ struct JpgBitReader {
     }
 };
 
-// STUFF: write 0x00 after 0xFF, as JPEG needs. Without it the pieces can still be shifted and joined.
-template <bool STUFF>
-struct BitWriter {
+// Writes JPEG data: 0x00 follows each 0xFF.
+struct JpgBitWriter {
     std::vector<uint8_t> buf;
     size_t len = 0;
     uint64_t acc = 0; // the lowest nbits bits are not written yet
@@ -495,7 +529,22 @@ struct BitWriter {
     }
     inline void stuffed(uint8_t b) {
         byte(b);
-        if (STUFF && b == 0xFF) byte(0x00);
+        if (b == 0xFF) byte(0x00);
+    }
+    // All bytes of [p, end); 16 more can be read
+    void stuffed(const uint8_t* p, const uint8_t* e) {
+        if (buf.size() < len + size_t(e - p) * 2 + 8) buf.resize(len * 3 / 2 + size_t(e - p) * 2 + 8);
+        uint8_t* o = buf.data() + len;
+        while (p < e) {
+            const uint64_t w = codec_jpeg_ctx::load_be(p);
+            if (e - p >= 8 && (w & ~(w + 0x0101010101010101ULL) & 0x8080808080808080ULL) == 0) { // surely no byte is 0xFF
+                codec_jpeg_ctx::store_be(o, w);
+                o += 8; p += 8;
+                continue;
+            }
+            for (int i = 0; i < 8 && p < e; ++i) { *o++ = *p; if (*p++ == 0xFF) *o++ = 0x00; }
+        }
+        len = size_t(o - buf.data());
     }
     // n <= 32
     inline void put_bits(uint32_t val, int n) {
@@ -504,7 +553,7 @@ struct BitWriter {
         if (nbits < 32) return;
         nbits -= 32;
         const uint32_t w = uint32_t(acc >> nbits);
-        if ((!STUFF || ((w & ~(w + 0x01010101U)) & 0x80808080U) == 0) && len + 4 <= buf.size()) { // no byte is 0xFF
+        if (((w & ~(w + 0x01010101U)) & 0x80808080U) == 0 && len + 4 <= buf.size()) { // no byte is 0xFF
             buf[len] = uint8_t(w >> 24); buf[len + 1] = uint8_t(w >> 16); buf[len + 2] = uint8_t(w >> 8); buf[len + 3] = uint8_t(w);
             len += 4;
         } else {
@@ -526,14 +575,40 @@ struct BitWriter {
             drain();
         }
     }
-    void append(const std::vector<uint8_t>& b) {
-        if (len + b.size() > buf.size()) buf.resize(len + b.size());
-        std::copy(b.begin(), b.end(), buf.begin() + ptrdiff_t(len));
-        len += b.size();
-    }
     std::vector<uint8_t> take() { buf.resize(len); return std::move(buf); }
 };
-using JpgBitWriter = BitWriter<true>;
+
+// A string of bits without any stuffing, so that pieces can be shifted and joined. 16 spare bytes stay behind its end.
+struct BitString {
+    std::vector<uint8_t> buf;
+    uint8_t* at = nullptr;
+    uint64_t acc = 0; // the first nbits bits (from the top) are not in whole bytes yet
+    int nbits = 0;
+
+    size_t bits() const { return size_t(at - buf.data()) * 8 + size_t(nbits); }
+    void room(size_t bytes) {
+        const size_t len = at ? size_t(at - buf.data()) : 0;
+        if (buf.size() < len + bytes + 16) buf.resize((buf.size() + bytes) * 3 / 2 + 16);
+        at = buf.data() + len;
+    }
+    // Writes through a copy of the state, which the compiler can keep in registers. room() must have been called.
+    struct Cursor {
+        uint8_t* at;
+        uint64_t acc;
+        int nbits;
+        // 1 <= n <= 32, no higher bits set in v
+        inline void put(uint64_t v, int n) {
+            acc |= v << (64 - n - nbits);
+            nbits += n;
+            codec_jpeg_ctx::store_be(at, acc);
+            at += nbits >> 3;
+            acc <<= nbits & 56;
+            nbits &= 7;
+        }
+    };
+    Cursor cursor() const { return {at, acc, nbits}; }
+    void set(const Cursor& c) { at = c.at; acc = c.acc; nbits = c.nbits; }
+};
 
 inline int extend_sign(int v, int s) {
     if (s <= 0 || s > 15) return 0;
@@ -545,7 +620,8 @@ inline int jpeg_cat(int v) {
     return v == 0 ? 0 : 32 - __builtin_clz(unsigned(std::abs(v)));
 }
 
-bool parse_and_decode_jpg(const uint8_t* data, size_t len, ParsedJpg& jp) {
+// Reads everything up to the picture data and finds its end.
+bool parse_headers(const uint8_t* data, size_t len, ParsedJpg& jp) {
     if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
     size_t pos = 2;
     bool seen_sof = false;
@@ -596,7 +672,7 @@ bool parse_and_decode_jpg(const uint8_t* data, size_t len, ParsedJpg& jp) {
                 jp.comp[c].bh = jp.mcu_h * jp.comp[c].vs;
                 total_blks += uint64_t(jp.comp[c].bw) * jp.comp[c].bh;
             }
-            if (total_blks > 4000000ULL) return false; // sanity bound ~256MP
+            if (total_blks > MAX_BLOCKS) return false;
             seen_sof = true;
         } else if (m == 0xC2 || (m >= 0xC3 && m <= 0xCF && m != 0xC4 && m != 0xCC)) {
             jp.sof_marker = m;
@@ -670,15 +746,19 @@ bool parse_and_decode_jpg(const uint8_t* data, size_t len, ParsedJpg& jp) {
     if (!seen_sof || jp.ecs_start == 0 || jp.ecs_end <= jp.ecs_start) return false;
 
     for (int c = 0; c < jp.nf; ++c) {
-        jp.coefs[c].assign(size_t(jp.comp[c].bh) * jp.comp[c].bw * 64, 0);
+        jp.ac_tab[jp.comp[c].ta].build_ac_lut();
+        jp.coefs[c].clear_to(size_t(jp.comp[c].bh) * size_t(jp.comp[c].bw));
     }
+    return true;
+}
 
-    // Huffman decode all MCUs cleanly
+// Decodes the picture data. row_done(n) is called when the first n MCU rows are complete; it returns false to stop.
+template <class RowDone>
+bool decode_picture(const uint8_t* data, ParsedJpg& jp, const RowDone& row_done) {
     JpgBitReader br;
     br.reset(data + jp.ecs_start, data + jp.ecs_end);
     int prev_dc[4] = {0, 0, 0, 0};
     int mcu_cnt = 0;
-    int total_mcus = jp.mcu_w * jp.mcu_h;
     int expected_rst = 0;
 
     for (int my = 0; my < jp.mcu_h; ++my) {
@@ -720,186 +800,282 @@ bool parse_and_decode_jpg(const uint8_t* data, size_t len, ParsedJpg& jp) {
                         prev_dc[c] = next_dc;
                         blk[0] = int16_t(prev_dc[c]);
 
-                        int k = 1;
-                        while (k < 64) {
-                            int rs = br.decode_huff(act);
+                        for (int k = 1; k < 64;) {
+                            if (br.nbits < 32) br.fill(32);
+                            const HuffTable::Ac e = act.ac_lut[(br.bitbuf >> (br.nbits - HuffTable::AC_BITS)) & ((1U << HuffTable::AC_BITS) - 1)];
+                            if (e.bits) [[likely]] {
+                                br.nbits -= e.bits;
+                                k += e.run;
+                                if (k > 63) {
+                                    if (e.run == 64) break;
+                                    return false;
+                                }
+                                blk[k++] = e.value;
+                                continue;
+                            }
+                            const int rs = br.decode_huff(act);
                             if (rs < 0) return false;
-                            if (rs == 0x00) break; // EOB
+                            if (rs == 0x00) break;
                             if (rs == 0xF0) {
                                 k += 16;
                                 if (k >= 64) return false;
                                 continue;
                             }
-                            int run = rs >> 4;
-                            int sz = rs & 0xF;
-                            if (sz == 0 || sz > 10) return false;
-                            k += run;
-                            if (k >= 64) return false;
-                            int val = extend_sign(br.get_bits(sz), sz);
-                            blk[k++] = int16_t(val);
-                        }
-                        if (br.hit_marker && (my * jp.mcu_w + mx + 1 < total_mcus)) {
-                            // Hit unexpected marker mid-stream only if not at byte boundary
+                            const int size = rs & 0xF;
+                            k += rs >> 4;
+                            if (size == 0 || size > 10 || k >= 64) return false;
+                            blk[k++] = int16_t(extend_sign(br.get_bits(size), size));
                         }
                     }
                 }
             }
             ++mcu_cnt;
         }
+        if (br.eof_zero_bytes > 64 || !row_done(my + 1)) return false;
     }
-
-    jp.supported = true;
     return true;
 }
 
-// Bit k is set if coefficient k is not zero.
-inline uint64_t nonzero_mask(const int16_t* blk) {
-    uint64_t m = 0;
-#if defined(__AVX2__)
-    for (int i = 0; i < 64; i += 32) {
-        const __m256i zero = _mm256_setzero_si256();
-        const __m256i a = _mm256_cmpeq_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + i)), zero);
-        const __m256i b = _mm256_cmpeq_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + i + 16)), zero);
-        const __m256i p = _mm256_permute4x64_epi64(_mm256_packs_epi16(a, b), 0xD8);
-        m |= uint64_t(~uint32_t(_mm256_movemask_epi8(p))) << i;
+// Huffman codes with the value bits still to be added, for one component
+struct BlockWriter {
+    // code: with room for the value below it; bits: of both together
+    struct Code { uint32_t code = 0; uint8_t bits = 1, ok = 0; }; // put() needs at least one bit
+    Code dc[17], ac[256];
+    void init(const HuffTable& d, const HuffTable& a) {
+        for (int s = 0; s < 17; ++s) if (d.has_sym[s]) dc[s] = {uint32_t(d.enc_code[s]) << s, uint8_t(d.enc_len[s] + s), 1};
+        for (int s = 0; s < 256; ++s) if (a.has_sym[s]) ac[s] = {uint32_t(a.enc_code[s]) << (s & 15), uint8_t(a.enc_len[s] + (s & 15)), 1};
     }
-#else
-    for (int k = 0; k < 64; ++k) m |= uint64_t(blk[k] != 0) << k;
-#endif
-    return m;
-}
-
-// Huffman-codes the MCUs [from, to); from is the start of a row or of a restart interval.
-// false: the file's Huffman tables lack a needed symbol.
-template <class Writer>
-bool write_mcus(const ParsedJpg& jp, int64_t from, int64_t to, Writer& bw) {
-    int prev_dc[4] = {0, 0, 0, 0};
-    if (from > 0 && from % jp.mcu_w == 0) { // the last block before these rows
-        for (int c = 0; c < jp.nf; ++c) prev_dc[c] = jp.coefs[c][(size_t(from / jp.mcu_w) * jp.comp[c].vs * jp.comp[c].bw - 1) * 64];
-    }
-    int64_t mcu_cnt = from;
-    int mx = int(from % jp.mcu_w);
-    for (int my = int(from / jp.mcu_w); mcu_cnt < to; ++my, mx = 0) {
-        for (; mx < jp.mcu_w && mcu_cnt < to; ++mx) {
-            if (jp.restart_interval && mcu_cnt > 0 && (mcu_cnt % jp.restart_interval) == 0) {
-                bw.flush_pad(true);
-                bw.byte(0xFF);
-                bw.byte(uint8_t(0xD0 + ((mcu_cnt / jp.restart_interval - 1) & 7)));
-                std::memset(prev_dc, 0, sizeof(prev_dc));
-            }
-
-            for (int c = 0; c < jp.nf; ++c) {
-                const auto& ci = jp.comp[c];
-                const HuffTable& dct = jp.dc_tab[ci.td];
-                const HuffTable& act = jp.ac_tab[ci.ta];
-                for (int r = 0; r < ci.vs; ++r) {
-                    int by = my * ci.vs + r;
-                    for (int cc = 0; cc < ci.hs; ++cc) {
-                        int bx = mx * ci.hs + cc;
-                        const int16_t* blk = jp.coefs[c].data() + (size_t(by) * ci.bw + bx) * 64;
-
-                        int dc = blk[0];
-                        int diff = dc - prev_dc[c];
-                        prev_dc[c] = dc;
-                        int s = jpeg_cat(diff);
-                        if (!dct.has_sym[s]) return false;
-                        bw.put_bits(dct.enc_code[s], dct.enc_len[s]);
-                        if (s > 0) {
-                            uint32_t bits = (diff < 0) ? uint32_t(diff + (1 << s) - 1) : uint32_t(diff);
-                            bw.put_bits(bits, s);
-                        }
-
-                        uint64_t nz = nonzero_mask(blk) & ~1ULL;
-                        const int last_nz = nz ? 63 - __builtin_clzll(nz) : 0;
-                        for (int prev = 0; nz; nz &= nz - 1) {
-                            const int k = __builtin_ctzll(nz);
-                            int zrun = k - prev - 1;
-                            prev = k;
-                            for (; zrun >= 16; zrun -= 16) {
-                                if (!act.has_sym[0xF0]) return false;
-                                bw.put_bits(act.enc_code[0xF0], act.enc_len[0xF0]);
-                            }
-                            const int v = blk[k], sz = jpeg_cat(v);
-                            const uint8_t rs = uint8_t((zrun << 4) | sz);
-                            if (sz > 15 || !act.has_sym[rs]) return false;
-                            const uint32_t bits = uint32_t(v < 0 ? v - 1 : v) & ((1U << sz) - 1U);
-                            bw.put_bits(uint32_t(act.enc_code[rs]) << sz | bits, act.enc_len[rs] + sz);
-                        }
-                        if (last_nz < 63) {
-                            if (!act.has_sym[0x00]) return false;
-                            bw.put_bits(act.enc_code[0x00], act.enc_len[0x00]);
-                        }
-                    }
-                }
-            }
-            ++mcu_cnt;
+    // 0: the file's Huffman tables lack a needed symbol
+    inline unsigned write(const int16_t* blk, int prev_dc, BitString::Cursor& out) const {
+        const auto value = [](int v, int size) { return uint32_t(v - (v < 0)) & ((1U << size) - 1U); };
+        const int diff = blk[0] - prev_dc, s = jpeg_cat(diff);
+        unsigned ok = dc[s].ok;
+        out.put(dc[s].code | value(diff, s), dc[s].bits);
+        const uint64_t mask = codec_jpeg_ctx::nonzero_mask(blk) & ~1ULL;
+        int last = 0;
+        for (uint64_t nz = mask; nz; nz &= nz - 1) {
+            const int k = std::countr_zero(nz), v = blk[k], size = jpeg_cat(v) & 15; // -32768 is the only value of size 16: it comes out wrong and is noticed
+            int run = k - last - 1;
+            last = k;
+            for (; run >= 16; run -= 16) [[unlikely]] { ok &= ac[0xF0].ok; out.put(ac[0xF0].code, ac[0xF0].bits); }
+            const Code c = ac[run << 4 | size];
+            ok &= c.ok;
+            out.put(c.code | value(v, size), c.bits);
         }
+        if (last != 63) { ok &= ac[0].ok; out.put(ac[0].code, ac[0].bits); }
+        return ok;
     }
-    return true;
+};
+
+// The coefficients from one MCU row on
+struct Window {
+    int16_t* coef[4]{};
+    int mcu_row = 0;
+};
+Window whole_picture(const ParsedJpg& jp) {
+    Window w;
+    for (int c = 0; c < jp.nf; ++c) w.coef[c] = jp.coefs[c].data();
+    return w;
+}
+
+// Huffman-codes the MCUs [from, to). prev_dc: of the blocks before them, updated.
+bool write_mcus(const ParsedJpg& jp, const BlockWriter* codes, const Window& w, int64_t from, int64_t to, int* prev_dc, BitString& out) {
+    unsigned ok = 1;
+    int my = int(from / jp.mcu_w), mx = int(from % jp.mcu_w);
+    for (int64_t i = from; i < to && ok; ++i) {
+        out.room(size_t(jp.nf) * 16 * 256);
+        BitString::Cursor at = out.cursor();
+        for (int c = 0; c < jp.nf; ++c) {
+            const CompInfo& ci = jp.comp[c];
+            for (int r = 0; r < ci.vs; ++r) for (int cc = 0; cc < ci.hs; ++cc) {
+                const int16_t* blk = w.coef[c] + (size_t((my - w.mcu_row) * ci.vs + r) * size_t(ci.bw) + size_t(mx * ci.hs + cc)) * 64;
+                ok &= codes[c].write(blk, prev_dc[c], at);
+                prev_dc[c] = blk[0];
+            }
+        }
+        out.set(at);
+        if (++mx == jp.mcu_w) { mx = 0; ++my; }
+    }
+    return ok != 0;
 }
 
 // Runs work(0) .. work(n - 1), on several threads if there are any.
+int worker_count(int n) { return std::min(n, int(std::max(1U, codec_rt::thread::hardware_concurrency()))); }
 template <class Work>
-void parallel_for(int n, const Work& work) {
+void parallel_for_workers(int n, const Work& work) { // work(i, number of the thread)
     std::vector<std::exception_ptr> errors(size_t(n), nullptr);
     std::atomic<int> next{0};
-    const auto run = [&] {
+    const auto run = [&](int worker) {
         for (int i; (i = next++) < n;) {
-            try { work(i); } catch (...) { errors[size_t(i)] = std::current_exception(); }
+            try { work(i, worker); } catch (...) { errors[size_t(i)] = std::current_exception(); }
         }
     };
-    const int threads = std::min(n, int(std::max(1U, codec_rt::thread::hardware_concurrency())));
     std::vector<codec_rt::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(run);
-    run();
+    for (int i = 1; i < worker_count(n); ++i) pool.emplace_back(run, i);
+    run(0);
     for (auto& t : pool) t.join();
     for (const auto& e : errors) if (e) std::rethrow_exception(e);
 }
+template <class Work>
+void parallel_for(int n, const Work& work) { parallel_for_workers(n, [&](int i, int) { work(i); }); }
 
-std::vector<uint8_t> reconstruct_ecs(const ParsedJpg& jp) {
-    JpgBitWriter bw;
-    bw.reserve(jp.ecs_end - jp.ecs_start + 64);
-    size_t blocks = 0;
-    for (int c = 0; c < jp.nf; ++c) blocks += size_t(jp.comp[c].bw) * size_t(jp.comp[c].bh);
-    const int64_t total = int64_t(jp.mcu_w) * jp.mcu_h, unit = jp.restart_interval ? jp.restart_interval : jp.mcu_w;
-    const int64_t units = (total + unit - 1) / unit;
-    const int parts = int(std::clamp<int64_t>(int64_t(blocks / 8192), 1, std::min<int64_t>(16, units)));
-    const auto each_part = [&](auto& piece) {
-        std::atomic<bool> ok{true};
-        parallel_for(parts, [&](int i) {
-            auto& w = piece[size_t(i)];
-            w.reserve((jp.ecs_end - jp.ecs_start) / size_t(parts) + 65536);
-            if (!write_mcus(jp, units * i / parts * unit, std::min(total, units * (i + 1) / parts * unit), w)) ok = false;
-            w.drain();
-        });
-        return bool(ok);
+// Joins the pieces, fills the last byte with ones and puts 0x00 after each 0xFF.
+std::vector<uint8_t> join_bits(std::vector<BitString>& piece) {
+    const int n = int(piece.size());
+    std::vector<size_t> start(size_t(n) + 1, 0), out_at(size_t(n) + 1, 0);
+    for (int i = 0; i < n; ++i) start[size_t(i) + 1] = start[size_t(i)] + piece[size_t(i)].bits();
+    // Piece i makes the bytes that begin inside it; the last piece also makes the incomplete one. A byte can reach into later pieces.
+    const auto first_byte = [&](int i) { return i == n ? (start[size_t(n)] + 7) / 8 : (start[size_t(i)] + 7) / 8; };
+    const auto byte_at = [&](int i, size_t b) { // slow, for the ends of the pieces
+        unsigned v = 0;
+        for (size_t bit = b * 8; bit < b * 8 + 8; ++bit) {
+            while (i < n && bit >= start[size_t(i) + 1]) ++i;
+            const size_t o = i < n ? bit - start[size_t(i)] : 0;
+            v = v * 2 + (i < n ? piece[size_t(i)].buf[o >> 3] >> (7 - (o & 7)) & 1U : 1U);
+        }
+        return uint8_t(v);
     };
-    if (parts == 1) {
-        if (!write_mcus(jp, 0, total, bw)) return {};
-    } else if (jp.restart_interval) { // every part starts with a restart marker, on a whole byte
-        std::vector<JpgBitWriter> piece(static_cast<size_t>(parts));
-        if (!each_part(piece)) return {};
-        for (auto& w : piece) {
-            w.flush_pad(true);
-            const auto bytes = w.take();
-            bw.append(bytes);
+    for (auto& p : piece) { p.room(16); codec_jpeg_ctx::store_be(p.at, p.acc); }
+    std::vector<std::vector<uint8_t>> part(static_cast<size_t>(n));
+    parallel_for(n, [&](int i) {
+        const size_t b0 = first_byte(i), b1 = std::max(first_byte(i + 1), b0), whole = std::max(b0, start[size_t(i) + 1] / 8);
+        std::vector<uint8_t>& o = part[size_t(i)];
+        o.resize((b1 - b0) + (b1 - b0) / 32 + 64);
+        size_t len = 0, b = b0;
+        const int shift = int((b0 * 8 - start[size_t(i)]) & 7);
+        const uint8_t* s = piece[size_t(i)].buf.data() + ((b0 * 8 - start[size_t(i)]) >> 3);
+        while (b < b1) {
+            if (o.size() < len + 64) o.resize(o.size() * 3 / 2 + 64);
+            if (b + 8 <= whole) {
+                const uint64_t w = codec_jpeg_ctx::load_be(s) << shift | uint64_t(s[8]) >> (8 - shift);
+                if ((w & ~(w + 0x0101010101010101ULL) & 0x8080808080808080ULL) == 0) { // surely no byte is 0xFF
+                    codec_jpeg_ctx::store_be(o.data() + len, w);
+                    len += 8; b += 8; s += 8;
+                    continue;
+                }
+                for (int j = 56; j >= 0; j -= 8) { const uint8_t v = uint8_t(w >> j); o[len++] = v; if (v == 0xFF) o[len++] = 0; }
+                b += 8; s += 8;
+                continue;
+            }
+            const uint8_t v = byte_at(i, b);
+            o[len++] = v;
+            if (v == 0xFF) o[len++] = 0;
+            ++b; ++s;
         }
-    } else {
-        std::vector<BitWriter<false>> piece(static_cast<size_t>(parts));
-        if (!each_part(piece)) return {};
-        for (const auto& w : piece) {
-            size_t i = 0;
-            for (; i + 4 <= w.len; i += 4) bw.put_bits(uint32_t(w.buf[i]) << 24 | uint32_t(w.buf[i + 1]) << 16 | uint32_t(w.buf[i + 2]) << 8 | w.buf[i + 3], 32);
-            for (; i < w.len; ++i) bw.put_bits(w.buf[i], 8);
-            bw.put_bits(uint32_t(w.acc), w.nbits);
-        }
-    }
-    bw.flush_pad(true);
-    return bw.take();
+        o.resize(len);
+    });
+    for (int i = 0; i < n; ++i) out_at[size_t(i) + 1] = out_at[size_t(i)] + part[size_t(i)].size();
+    std::vector<uint8_t> out(out_at[size_t(n)]);
+    parallel_for(n, [&](int i) { std::copy(part[size_t(i)].begin(), part[size_t(i)].end(), out.begin() + ptrdiff_t(out_at[size_t(i)])); });
+    return out;
 }
 
+// The picture data again. Without restart markers it is written band by band: Rebuild::band() can run as soon as the
+// coefficients of a band are known, on any thread. Its first MCU waits for finish(), since it needs the band before.
+class Rebuild {
+    const ParsedJpg& jp;
+    std::vector<int64_t> cut; // MCU rows
+    std::vector<BitString> piece;
+    std::vector<JpgBitWriter> parts; // with restart markers
+    bool bands_restart = false;       // each band begins behind a restart marker
+    BlockWriter codes[4];
+    std::atomic<bool> ok{true};
+
+    struct Ends { std::vector<int16_t> first; int last_dc[4]{}; }; // of a band: the blocks of its first MCU, its last DC values
+    std::vector<Ends> ends;
+
+public:
+    Rebuild(const ParsedJpg& j, int bands) : jp(j), piece(static_cast<size_t>(bands)), ends(static_cast<size_t>(bands)) {
+        for (int i = 0; i <= bands; ++i) cut.push_back(int64_t(jp.mcu_h) * i / bands);
+        for (int c = 0; c < jp.nf; ++c) codes[c].init(jp.dc_tab[jp.comp[c].td], jp.ac_tab[jp.comp[c].ta]);
+        if (!jp.restart_interval) return;
+        bands_restart = true;
+        for (int i = 0; i < bands; ++i) bands_restart = bands_restart && cut[size_t(i)] * jp.mcu_w % jp.restart_interval == 0;
+        parts.resize(static_cast<size_t>(bands));
+    }
+    // Can the bands be written one by one, without the rest of the picture?
+    bool separate() const { return !jp.restart_interval || bands_restart; }
+    void band(int i, const Window& w) {
+        if (jp.restart_interval) {
+            const int64_t unit = jp.restart_interval;
+            if (bands_restart) write_units(cut[size_t(i)] * jp.mcu_w / unit, (cut[size_t(i) + 1] * jp.mcu_w + unit - 1) / unit, parts[size_t(i)], w);
+            return;
+        }
+        BitString& out = piece[size_t(i)];
+        const int64_t from = cut[size_t(i)] * jp.mcu_w, to = cut[size_t(i) + 1] * jp.mcu_w;
+        const size_t row = size_t(cut[size_t(i)] - w.mcu_row), end = size_t(cut[size_t(i) + 1] - w.mcu_row);
+        Ends& e = ends[size_t(i)];
+        int dc[4]{};
+        for (int c = 0; c < jp.nf; ++c) {
+            const CompInfo& ci = jp.comp[c];
+            for (int y = 0; y < ci.vs; ++y) {
+                const int16_t* first = w.coef[c] + (row * size_t(ci.vs) + size_t(y)) * size_t(ci.bw) * 64;
+                e.first.insert(e.first.end(), first, first + ci.hs * 64);
+            }
+            dc[c] = e.first[e.first.size() - 64];
+            e.last_dc[c] = w.coef[c][(end * size_t(ci.vs) * size_t(ci.bw) - 1) * 64];
+        }
+        out.room((jp.ecs_end - jp.ecs_start) / piece.size() * 5 / 4 + 1024);
+        if (!write_mcus(jp, codes, w, from + 1, to, dc, out)) ok = false;
+    }
+    // Empty: the file's Huffman tables lack a needed symbol.
+    std::vector<uint8_t> finish() {
+        if (jp.restart_interval) return with_restarts();
+        std::vector<BitString> all;
+        for (size_t i = 0; i < piece.size(); ++i) {
+            int dc[4]{};
+            if (i) std::copy_n(ends[i - 1].last_dc, 4, dc);
+            BitString first;
+            first.room(size_t(jp.nf) * 16 * 256);
+            BitString::Cursor at = first.cursor();
+            const int16_t* blk = ends[i].first.data();
+            for (int c = 0; c < jp.nf; ++c) for (int k = 0; k < jp.comp[c].hs * jp.comp[c].vs; ++k, blk += 64) {
+                if (!codes[c].write(blk, dc[c], at)) ok = false;
+                dc[c] = blk[0];
+            }
+            first.set(at);
+            all.push_back(std::move(first));
+            all.push_back(std::move(piece[i]));
+        }
+        if (!ok) return {};
+        return join_bits(all);
+    }
+
+private:
+    // Restart intervals [from, to), each with the marker before it
+    void write_units(int64_t from, int64_t to, JpgBitWriter& o, const Window& w) {
+        const int64_t total = int64_t(jp.mcu_w) * jp.mcu_h, unit = jp.restart_interval;
+        o.reserve((jp.ecs_end - jp.ecs_start) / parts.size() * 5 / 4 + 65536);
+        BitString s;
+        for (int64_t u = from; u < to && ok; ++u) {
+            int dc[4]{};
+            s.room(0);
+            s.set({s.buf.data(), 0, 0});
+            if (!write_mcus(jp, codes, w, u * unit, std::min(total, (u + 1) * unit), dc, s)) ok = false;
+            if (s.nbits) {
+                BitString::Cursor c = s.cursor();
+                c.put((1U << (8 - c.nbits)) - 1U, 8 - c.nbits);
+                s.set(c);
+            }
+            if (u) { o.byte(0xFF); o.byte(uint8_t(0xD0 + ((u - 1) & 7))); }
+            o.stuffed(s.buf.data(), s.at);
+        }
+    }
+    std::vector<uint8_t> with_restarts() {
+        const int n = int(parts.size());
+        const int64_t units = (int64_t(jp.mcu_w) * jp.mcu_h + jp.restart_interval - 1) / jp.restart_interval;
+        if (!bands_restart) parallel_for(n, [&](int i) { write_units(units * i / n, units * (i + 1) / n, parts[size_t(i)], whole_picture(jp)); });
+        if (!ok) return {};
+        std::vector<size_t> at(size_t(n) + 1, 0);
+        for (int i = 0; i < n; ++i) at[size_t(i) + 1] = at[size_t(i)] + parts[size_t(i)].len;
+        std::vector<uint8_t> out(at[size_t(n)]);
+        parallel_for(n, [&](int i) { std::copy_n(parts[size_t(i)].buf.begin(), parts[size_t(i)].len, out.begin() + ptrdiff_t(at[size_t(i)])); });
+        return out;
+    }
+};
+
 // ============================================================================
-// 4. DCT coefficients: context mixing, see codec_jpeg_ctx.hpp
+// 4. DCT coefficients, see codec_jpeg_ctx.hpp
 // ============================================================================
 // Quantization tables of the header segments in d, zigzag order. The encoder and the decoder call this with the same bytes.
 void read_quant_tables(const uint8_t* d, size_t n, uint16_t q[4][64]) {
@@ -923,75 +1099,168 @@ void read_quant_tables(const uint8_t* d, size_t n, uint16_t q[4][64]) {
 
 // The picture is cut into bands of whole MCU rows that are coded independently, one thread each.
 constexpr int MAX_BANDS = 16;
-constexpr size_t BAND_BYTES = 150000; // of the original JPEG
+constexpr size_t BAND_BYTES = 150000;      // of the original JPEG
+constexpr size_t SMALL_BAND_BYTES = 40000; // for up to four bands: costs about 1% but keeps four cores busy
 
-template <class Work>
-void for_each_band(ParsedJpg& jp, const uint8_t* headers, size_t headers_len, int bands, const Work& work) {
-    uint16_t q[4][64];
-    read_quant_tables(headers, headers_len, q);
+int band_count(const ParsedJpg& jp) {
+    const size_t n = jp.ecs_end - jp.ecs_start;
+    return std::clamp(int(std::min<size_t>(MAX_BANDS, std::max(n / BAND_BYTES, std::min<size_t>(4, n / SMALL_BAND_BYTES)))), 1, jp.mcu_h);
+}
+
+struct BandPlanes {
     codec_jpeg_ctx::Plane planes[4];
-    for (int c = 0; c < jp.nf; ++c) {
-        const CompInfo& ci = jp.comp[c];
-        planes[c].bw = ci.bw; planes[c].bh = ci.bh; planes[c].hs = ci.hs; planes[c].vs = ci.vs;
-        planes[c].coef = jp.coefs[c].data();
-        std::copy(q[ci.tq & 3], q[ci.tq & 3] + 64, planes[c].quant);
+    BandPlanes(const ParsedJpg& jp, const uint8_t* headers, size_t headers_len) {
+        uint16_t q[4][64];
+        read_quant_tables(headers, headers_len, q);
+        for (int c = 0; c < jp.nf; ++c) {
+            const CompInfo& ci = jp.comp[c];
+            planes[c].bw = ci.bw; planes[c].bh = ci.bh; planes[c].hs = ci.hs; planes[c].vs = ci.vs;
+            std::copy(q[ci.tq & 3], q[ci.tq & 3] + 64, planes[c].quant);
+        }
     }
-    parallel_for(bands, [&](int i) {
+    template <class Coder>
+    void code(const ParsedJpg& jp, const Window& w, Coder& rc, int i, int bands, std::vector<codec_jpeg_ctx::Row>& model) const {
+        codec_jpeg_ctx::Plane p[4];
         int y0[4]{}, y1[4]{};
         for (int c = 0; c < jp.nf; ++c) {
             y0[c] = int(int64_t(jp.mcu_h) * i / bands) * jp.comp[c].vs;
             y1[c] = int(int64_t(jp.mcu_h) * (i + 1) / bands) * jp.comp[c].vs;
+            p[c] = planes[c];
+            p[c].coef = w.coef[c];
+            p[c].first_row = w.mcu_row * jp.comp[c].vs;
         }
-        work(i, planes, y0, y1);
-    });
+        codec_jpeg_ctx::BlockCoder<Coder>(rc, model).run(p, jp.nf, y0, y1);
+    }
+};
+
+using Bands = std::vector<std::vector<uint8_t>>;
+
+std::vector<uint8_t> encode_band(const ParsedJpg& jp, BandPlanes& planes, int i, int bands, std::vector<codec_jpeg_ctx::Row>& model) {
+    codec_jpeg_ctx::Encoder rc((jp.ecs_end - jp.ecs_start) / size_t(bands));
+    planes.code(jp, whole_picture(jp), rc, i, bands, model);
+    rc.finish();
+    return std::move(rc.out);
 }
 
 // [u8 bands] [u32 size] * bands, then the bands
-void encode_dct_stream(ParsedJpg& jp, const uint8_t* headers, size_t headers_len, std::vector<uint8_t>& out) {
-    const size_t want = std::min<size_t>(MAX_BANDS, (jp.ecs_end - jp.ecs_start) / BAND_BYTES);
-    const int bands = std::clamp(int(want), 1, jp.mcu_h);
-    std::vector<std::vector<uint8_t>> parts(static_cast<size_t>(bands));
-    for_each_band(jp, headers, headers_len, bands, [&](int i, codec_jpeg_ctx::Plane* planes, const int* y0, const int* y1) {
-        codec_jpeg_ctx::Encoder rc;
-        codec_jpeg_ctx::BlockCoder<codec_jpeg_ctx::Encoder>(rc).run(planes, jp.nf, y0, y1);
-        rc.finish();
-        parts[size_t(i)] = std::move(rc.out);
-    });
-    out.push_back(uint8_t(bands));
+void put_bands(const Bands& parts, std::vector<uint8_t>& out) {
+    size_t total = 0;
+    for (const auto& p : parts) total += p.size() + 4;
+    out.reserve(out.size() + total + 1);
+    out.push_back(uint8_t(parts.size()));
     for (const auto& p : parts) put_u32(out, uint32_t(p.size()));
     for (const auto& p : parts) out.insert(out.end(), p.begin(), p.end());
 }
 
-void decode_dct_stream(const uint8_t*& p, const uint8_t* end, const uint8_t* headers, size_t headers_len, ParsedJpg& jp) {
-    if (jp.nf != 1 && jp.nf != 3) throw std::runtime_error("LLJ2: bad number of components");
-    if (p >= end) throw std::runtime_error("LLJ2: the data ends too early");
+// Decodes all bands. With rebuild, only the bands at work are in memory, and it gets each of them on the same thread;
+// otherwise everything goes to jp.coefs.
+void decode_dct_stream(const uint8_t*& p, const uint8_t* end, const uint8_t* headers, size_t headers_len, ParsedJpg& jp, std::unique_ptr<Rebuild>* rebuild) {
+    if (jp.nf != 1 && jp.nf != 3) throw std::runtime_error("LLJ3: bad number of components");
+    if (p >= end) throw std::runtime_error("LLJ3: the data ends too early");
     const int bands = *p++;
-    if (bands < 1 || bands > MAX_BANDS || bands > jp.mcu_h || end - p < bands * 4) throw std::runtime_error("LLJ2: bad band count");
+    if (bands < 1 || bands > MAX_BANDS || bands > jp.mcu_h || end - p < bands * 4) throw std::runtime_error("LLJ3: bad band count");
     std::vector<std::pair<const uint8_t*, size_t>> parts;
     const uint8_t* at = p + bands * 4;
     for (int i = 0; i < bands; ++i, p += 4) {
         const uint32_t n = get_u32(p);
-        if (n == 0 || n > size_t(end - at)) throw std::runtime_error("LLJ2: the data ends too early");
+        if (n == 0 || n > size_t(end - at)) throw std::runtime_error("LLJ3: the data ends too early");
         parts.emplace_back(at, n);
         at += n;
     }
     p = at;
-    for (int c = 0; c < jp.nf; ++c) {
-        if (jp.comp[c].bw <= 0 || jp.comp[c].bh <= 0) throw std::runtime_error("LLJ2: bad component size");
-        jp.coefs[c].assign(size_t(jp.comp[c].bh) * size_t(jp.comp[c].bw) * 64, 0);
-    }
-    for_each_band(jp, headers, headers_len, bands, [&](int i, codec_jpeg_ctx::Plane* planes, const int* y0, const int* y1) {
+    for (int c = 0; c < jp.nf; ++c) if (jp.comp[c].bw <= 0 || jp.comp[c].bh <= 0) throw std::runtime_error("LLJ3: bad component size");
+    if (rebuild) *rebuild = std::make_unique<Rebuild>(jp, bands);
+    const bool separate = rebuild && (*rebuild)->separate();
+    if (!separate) for (int c = 0; c < jp.nf; ++c) jp.coefs[c].clear_to(size_t(jp.comp[c].bh) * size_t(jp.comp[c].bw));
+    const BandPlanes planes(jp, headers, headers_len);
+    // Large bands first, so that all threads finish at about the same time
+    std::vector<int> order(static_cast<size_t>(bands));
+    for (int i = 0; i < bands; ++i) order[size_t(i)] = i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return parts[size_t(a)].second > parts[size_t(b)].second; });
+    struct Memory { Coefs coef[4]; std::vector<codec_jpeg_ctx::Row> model; };
+    std::vector<Memory> memory(static_cast<size_t>(worker_count(bands)));
+    parallel_for_workers(bands, [&](int n, int worker) {
+        const int i = order[size_t(n)];
+        Window w = whole_picture(jp);
+        if (separate) {
+            w.mcu_row = int(int64_t(jp.mcu_h) * i / bands);
+            for (int c = 0; c < jp.nf; ++c) {
+                Coefs& m = memory[size_t(worker)].coef[c];
+                if (!m.data()) m.clear_to(size_t(jp.mcu_h / bands + 1) * size_t(jp.comp[c].vs) * size_t(jp.comp[c].bw));
+                w.coef[c] = m.data();
+            }
+        }
         codec_jpeg_ctx::Decoder rc(parts[size_t(i)].first, parts[size_t(i)].second);
-        codec_jpeg_ctx::BlockCoder<codec_jpeg_ctx::Decoder>(rc).run(planes, jp.nf, y0, y1);
+        planes.code(jp, w, rc, i, bands, memory[size_t(worker)].model);
+        if (separate) (*rebuild)->band(i, w);
     });
 }
 
+// Decodes the picture data of a baseline file while other threads already code the finished bands.
+// Returns false if the file is not a clean baseline JPEG. rebuilt: the picture data made from the coefficients.
+bool code_while_reading(const uint8_t* data, ParsedJpg& jp, Bands& parts, std::vector<uint8_t>& rebuilt) {
+    const int bands = band_count(jp);
+    parts.assign(size_t(bands), {});
+    BandPlanes planes(jp, data, jp.ecs_start);
+    Rebuild rebuild(jp, bands);
+    const Window whole = whole_picture(jp);
+    std::mutex m;
+    std::condition_variable cv;
+    int next = 0, rows = 0;
+    bool stop = false;
+    std::exception_ptr error;
+    const auto work = [&] {
+        std::vector<codec_jpeg_ctx::Row> model;
+        for (;;) {
+            int i;
+            {
+                std::unique_lock<std::mutex> lock(m);
+                if (stop || next == bands) return;
+                i = next++;
+                cv.wait(lock, [&] { return stop || rows >= int(int64_t(jp.mcu_h) * (i + 1) / bands); });
+                if (stop) return;
+            }
+            try {
+                parts[size_t(i)] = encode_band(jp, planes, i, bands, model);
+                rebuild.band(i, whole);
+            } catch (...) {
+                const std::lock_guard<std::mutex> lock(m);
+                error = std::current_exception();
+                stop = true;
+                cv.notify_all();
+            }
+        }
+    };
+    std::vector<codec_rt::thread> pool;
+#if !defined(CODEC_NO_THREADS) // otherwise all bands are coded below, after reading
+    for (int i = std::min(bands, int(std::max(1U, codec_rt::thread::hardware_concurrency()))); i > 1; --i) pool.emplace_back(work);
+#endif
+    bool ok = false;
+    try {
+        ok = decode_picture(data, jp, [&](int n) {
+            const std::lock_guard<std::mutex> lock(m);
+            const int before = rows;
+            rows = n;
+            for (int i = 0; i < bands; ++i) if (const int end = int(int64_t(jp.mcu_h) * (i + 1) / bands); before < end && end <= n) cv.notify_all();
+            return !stop;
+        });
+    } catch (...) { error = std::current_exception(); }
+    if (!ok) { const std::lock_guard<std::mutex> lock(m); stop = true; cv.notify_all(); }
+    work();
+    for (auto& t : pool) t.join();
+    if (error) std::rethrow_exception(error);
+    if (!ok) return false;
+    rebuilt = rebuild.finish();
+    return !rebuilt.empty();
+}
+
 // ============================================================================
-// 5. Progressive JPEG (SOF2) Engine (ITU-T T.81 Annex G) — LLJ2 mode=2
+// 5. Progressive JPEG (SOF2) Engine (ITU-T T.81 Annex G) — LLJ3 mode=2
 // ============================================================================
 constexpr size_t MAX_PROG_SCANS = 64;
 constexpr size_t MAX_PROG_FIXES_PER_SCAN = 4096;
 constexpr size_t MAX_PROG_FIXES_TOTAL = 8192;
+constexpr size_t MAX_PROG_BREAKS = 65535;
 constexpr int PROG_MAX_CORR_BITS = 1000;
 constexpr int PROG_BE_FLUSH_THRESH = PROG_MAX_CORR_BITS - 64 + 1; // matches libjpeg jcphuff.c
 
@@ -1021,6 +1290,9 @@ struct ProgScan {
     uint8_t comp_idx[4]{};
     int dc_tab_idx[4]{-1, -1, -1, -1};
     int ac_tab_idx[4]{-1, -1, -1, -1};
+    // Most programs end a run of empty blocks by the same rule. If a file does not, these are the blocks before which a run ended.
+    bool own_breaks = false;
+    std::vector<uint32_t> breaks;
 };
 
 struct ProgJpg {
@@ -1061,7 +1333,7 @@ bool align_to_rst(JpgBitReader& br, int expected_rst, const uint8_t*& out_next_s
     return true;
 }
 
-bool parse_and_decode_prog_scan(const uint8_t* ecs_data, size_t ecs_len, ProgJpg& pj, const ProgScan& sc) {
+bool parse_and_decode_prog_scan(const uint8_t* ecs_data, size_t ecs_len, ProgJpg& pj, ProgScan& sc) {
     const ParsedJpg& jp = pj.base;
     JpgBitReader br;
     br.reset(ecs_data, ecs_data + ecs_len);
@@ -1078,6 +1350,11 @@ bool parse_and_decode_prog_scan(const uint8_t* ecs_data, size_t ecs_len, ProgJpg
     int expected_rst = 0;
     int eobrun = 0;
     int mcu_cnt = 0;
+    int run_end = -1; // the block after the last run, unless that run had the greatest length
+    const auto note_run = [&](bool whole_block) {
+        if (whole_block && run_end == mcu_cnt && sc.breaks.size() <= MAX_PROG_BREAKS) sc.breaks.push_back(uint32_t(mcu_cnt));
+        run_end = eobrun == 0x7FFF ? -1 : mcu_cnt + eobrun;
+    };
 
     auto handle_rst = [&]() -> bool {
         if (ri && mcu_cnt > 0 && (mcu_cnt % ri) == 0) {
@@ -1087,6 +1364,7 @@ bool parse_and_decode_prog_scan(const uint8_t* ecs_data, size_t ecs_len, ProgJpg
             expected_rst = (expected_rst + 1) & 7;
             std::memset(prev_dc, 0, sizeof(prev_dc));
             eobrun = 0;
+            run_end = -1;
         }
         return true;
     };
@@ -1192,6 +1470,7 @@ bool parse_and_decode_prog_scan(const uint8_t* ecs_data, size_t ecs_len, ProgJpg
                             }
                             eobrun = 1 << r;
                             if (r > 0) eobrun += br.get_bits(r);
+                            note_run(k == ss);
                             --eobrun;
                             break;
                         }
@@ -1230,6 +1509,7 @@ bool parse_and_decode_prog_scan(const uint8_t* ecs_data, size_t ecs_len, ProgJpg
                         if (r != 15) {
                             eobrun = 1 << r;
                             if (r > 0) eobrun += br.get_bits(r);
+                            note_run(k == ss);
                             break;
                         }
                     }
@@ -1387,7 +1667,7 @@ bool parse_sof_segment(const uint8_t* seg, size_t slen, uint8_t marker, ParsedJp
         jp.comp[c].bh = jp.mcu_h * jp.comp[c].vs;
         total_blks += uint64_t(jp.comp[c].bw) * uint64_t(jp.comp[c].bh);
     }
-    if (total_blks == 0 || total_blks > 4000000ULL) return false;
+    if (total_blks == 0 || total_blks > MAX_BLOCKS) return false;
     return true;
 }
 
@@ -1423,7 +1703,7 @@ bool parse_and_decode_prog_jpg(const uint8_t* data, size_t len, ProgJpg& pj) {
             if (seen_sof) return false;
             if (!parse_sof_segment(seg, slen, m, pj.base)) return false;
             for (int c = 0; c < pj.base.nf; ++c) {
-                pj.base.coefs[c].assign(size_t(pj.base.comp[c].bh) * pj.base.comp[c].bw * 64, 0);
+                pj.base.coefs[c].clear_to(size_t(pj.base.comp[c].bh) * size_t(pj.base.comp[c].bw));
             }
             seen_sof = true;
         } else if (m == 0xC0 || m == 0xC1 || (m >= 0xC3 && m <= 0xCF && m != 0xC4 && m != 0xCC)) {
@@ -1478,10 +1758,7 @@ bool parse_and_decode_prog_jpg(const uint8_t* data, size_t len, ProgJpg& pj) {
             }
             if (cur >= len || data[cur] != 0xFF || cur + 1 >= len) return false;
             sc.ecs_end = cur;
-            if (!parse_and_decode_prog_scan(data + sc.ecs_start, sc.ecs_end - sc.ecs_start, pj, sc)) {
-                return false;
-            }
-            pj.scans.push_back(sc);
+            pj.scans.push_back(std::move(sc));
             pre_start = cur;
             pos = cur;
             continue;
@@ -1490,11 +1767,34 @@ bool parse_and_decode_prog_jpg(const uint8_t* data, size_t len, ProgJpg& pj) {
     }
 
     if (!seen_sof || !seen_eoi || pj.scans.empty()) return false;
-    pj.base.supported = true;
-    return true;
+
+    // A scan needs the earlier ones that hold bits of the same coefficients. All others can be read at the same time.
+    const int n = int(pj.scans.size());
+    std::vector<int> step(size_t(n), 0);
+    int steps = 1;
+    for (int i = 0; i < n; ++i) {
+        const ProgScan& a = pj.scans[size_t(i)];
+        for (int j = 0; j < i; ++j) {
+            const ProgScan& b = pj.scans[size_t(j)];
+            bool shared = false;
+            for (int x = 0; x < a.ns; ++x) for (int y = 0; y < b.ns; ++y) shared = shared || a.comp_idx[x] == b.comp_idx[y];
+            if (shared && a.ss <= b.se && b.ss <= a.se) step[size_t(i)] = std::max(step[size_t(i)], step[size_t(j)] + 1);
+        }
+        steps = std::max(steps, step[size_t(i)] + 1);
+    }
+    std::atomic<bool> ok{true};
+    for (int s = 0; s < steps && ok; ++s) {
+        std::vector<int> now;
+        for (int i = 0; i < n; ++i) if (step[size_t(i)] == s) now.push_back(i);
+        parallel_for(int(now.size()), [&](int i) {
+            ProgScan& sc = pj.scans[size_t(now[size_t(i)])];
+            if (ok && !parse_and_decode_prog_scan(data + sc.ecs_start, sc.ecs_end - sc.ecs_start, pj, sc)) ok = false;
+        });
+    }
+    return ok;
 }
 
-std::vector<uint8_t> reconstruct_prog_ecs(const ProgJpg& pj, const ProgScan& sc, bool pad_one) {
+std::vector<uint8_t> reconstruct_prog_ecs(const ProgJpg& pj, const ProgScan& sc, bool pad_one, bool own_breaks) {
     const ParsedJpg& jp = pj.base;
     JpgBitWriter bw;
     bw.reserve((sc.ecs_end > sc.ecs_start ? sc.ecs_end - sc.ecs_start : 64) + 64);
@@ -1531,7 +1831,12 @@ std::vector<uint8_t> reconstruct_prog_ecs(const ProgJpg& pj, const ProgScan& sc,
         return true;
     };
 
+    size_t next_break = 0;
     auto handle_rst = [&](const HuffTable* act_for_eob) -> bool {
+        if (own_breaks && next_break < sc.breaks.size() && sc.breaks[next_break] == uint32_t(mcu_cnt)) {
+            ++next_break;
+            if (act_for_eob && !emit_eobrun(*act_for_eob)) return false;
+        }
         if (ri && mcu_cnt > 0 && (mcu_cnt % ri) == 0) {
             if (act_for_eob && !emit_eobrun(*act_for_eob)) return false;
             flush_pad();
@@ -1706,7 +2011,7 @@ std::vector<uint8_t> reconstruct_prog_ecs(const ProgJpg& pj, const ProgScan& sc,
             if (r > 0 || emit_start < corr_len) {
                 ++eobrun;
                 for (int i = emit_start; i < corr_len; ++i) eob_corr.push_back(block_corr[i]);
-                if (eobrun == 0x7FFF || int(eob_corr.size()) > PROG_BE_FLUSH_THRESH) {
+                if (eobrun == 0x7FFF || (!own_breaks && int(eob_corr.size()) > PROG_BE_FLUSH_THRESH)) {
                     if (!emit_eobrun(act)) return {};
                 }
             }
@@ -1728,26 +2033,21 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
     if (len > MAX_JPG_BYTES) throw std::invalid_argument("JPEG exceeds 256MB limit");
 
     ParsedJpg jp;
-    bool ok = parse_and_decode_jpg(jpg_data, len, jp);
+    Bands parts;
+    std::vector<uint8_t> re_ecs;
+    bool ok = false;
+    try { ok = parse_headers(jpg_data, len, jp) && code_while_reading(jpg_data, jp, parts, re_ecs); } catch (const std::runtime_error&) { ok = false; }
     std::vector<std::pair<uint32_t, uint8_t>> fixes;
-
-    if (ok) {
-        auto re_ecs = reconstruct_ecs(jp);
-        size_t orig_ecs_len = jp.ecs_end - jp.ecs_start;
-        if (re_ecs.size() == orig_ecs_len) {
-            if (std::memcmp(re_ecs.data(), jpg_data + jp.ecs_start, orig_ecs_len) != 0) {
-                // Collect minor byte diffs (e.g. 0-bit pad instead of 1-bit pad before EOI/RST)
-                for (size_t i = 0; i < orig_ecs_len; ++i) {
-                    if (re_ecs[i] != jpg_data[jp.ecs_start + i]) {
-                        fixes.emplace_back(uint32_t(i), jpg_data[jp.ecs_start + i]);
-                        if (fixes.size() > 256) { ok = false; break; }
-                    }
-                }
-            }
-        } else {
-            ok = false;
+    const size_t orig_ecs_len = jp.ecs_end - jp.ecs_start;
+    ok = ok && re_ecs.size() == orig_ecs_len;
+    if (ok && std::memcmp(re_ecs.data(), jpg_data + jp.ecs_start, orig_ecs_len) != 0) {
+        // A few different bytes, for example 0-bits before a marker
+        for (size_t i = 0; i < orig_ecs_len && ok; ++i) {
+            if (re_ecs[i] != jpg_data[jp.ecs_start + i]) fixes.emplace_back(uint32_t(i), jpg_data[jp.ecs_start + i]);
+            ok = fixes.size() <= 256;
         }
     }
+    std::vector<uint8_t>().swap(re_ecs);
 
     std::vector<uint8_t> out;
     if (ok) {
@@ -1766,11 +2066,10 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
             out.push_back(fx.second);
         }
 
-        bool coded = true;
-        try { encode_dct_stream(jp, jpg_data, jp.ecs_start, out); } catch (const std::runtime_error&) { coded = false; }
+        put_bands(parts, out);
 
         // Only emit mode=1 if smaller than mode=0 fallback!
-        if (coded && out.size() < 9 + len) {
+        if (out.size() < 9 + len) {
             if (out_stats) {
                 out_stats->recompressed = true;
                 out_stats->sof_marker = jp.sof_marker;
@@ -1784,13 +2083,6 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
         }
     }
 
-    // Mode 0 fallback: raw framing (or aux compressed if SOF2 with 262KB zero tail!)
-    std::vector<uint8_t> raw_out;
-    raw_out.reserve(9 + len);
-    raw_out.insert(raw_out.end(), MAGIC, MAGIC + 4);
-    raw_out.push_back(0);
-    compress_aux(jpg_data, uint32_t(len), raw_out);
-
     // Mode 2: Progressive JPEG (SOF2) DCT recompression
     if (jp.sof_marker == 0xC2) {
         ProgJpg pj;
@@ -1799,58 +2091,60 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
             uint64_t pad_ones_mask = 0;
             std::vector<std::vector<std::pair<uint32_t, uint8_t>>> scan_fixes(pj.scans.size());
             size_t total_fixes = 0;
-            size_t total_ecs = 0;
 
-            for (size_t s = 0; s < pj.scans.size(); ++s) {
-                const auto& sc = pj.scans[s];
-                size_t orig_len = sc.ecs_end - sc.ecs_start;
-                total_ecs += orig_len;
-
+            std::vector<uint8_t> pads(pj.scans.size(), 1);
+            std::atomic<bool> all_match{true};
+            // Checking the scans and coding the coefficients share the threads. Large scans first.
+            std::vector<uint8_t> non_ecs;
+            for (const auto& sc : pj.scans) non_ecs.insert(non_ecs.end(), jpg_data + sc.pre_start, jpg_data + sc.pre_end);
+            non_ecs.insert(non_ecs.end(), jpg_data + pj.tail_start, jpg_data + len);
+            pj.base.ecs_start = 0; // band_count() and the coder only need the size of the picture data
+            pj.base.ecs_end = len - std::min(len, non_ecs.size());
+            const int scans = int(pj.scans.size()), bands = band_count(pj.base);
+            std::vector<int> order(static_cast<size_t>(scans));
+            for (int i = 0; i < scans; ++i) order[size_t(i)] = i;
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pj.scans[size_t(a)].ecs_end - pj.scans[size_t(a)].ecs_start > pj.scans[size_t(b)].ecs_end - pj.scans[size_t(b)].ecs_start; });
+            BandPlanes planes(pj.base, non_ecs.data(), non_ecs.size());
+            Bands coded(static_cast<size_t>(bands));
+            std::vector<std::vector<codec_jpeg_ctx::Row>> models(static_cast<size_t>(worker_count(scans + bands)));
+            std::atomic<bool> coded_ok{true};
+            parallel_for_workers(scans + bands, [&](int i, int worker) {
+                if (i >= scans) {
+                    if (!all_match) return;
+                    try { coded[size_t(i - scans)] = encode_band(pj.base, planes, i - scans, bands, models[size_t(worker)]); } catch (const std::runtime_error&) { coded_ok = false; }
+                    return;
+                }
+                const size_t s = size_t(order[size_t(i)]);
+                ProgScan& sc = pj.scans[s];
+                const size_t orig_len = sc.ecs_end - sc.ecs_start;
                 bool matched = false;
-                bool best_pad_one = true;
-                std::vector<std::pair<uint32_t, uint8_t>> best_fixes;
-
-                for (int attempt = 0; attempt < 2; ++attempt) {
-                    bool pad_one = (attempt == 0);
-                    auto re_ecs = reconstruct_prog_ecs(pj, sc, pad_one);
-                    if (re_ecs.size() != orig_len) continue;
-
+                // The usual rule for runs of empty blocks first, then the ends found in this file; each with 1 and 0 as filling bits.
+                for (int attempt = 0; attempt < 4 && all_match; ++attempt) {
+                    const bool pad_one = !(attempt & 1), own = attempt >= 2;
+                    if (own && (matched || sc.breaks.size() > MAX_PROG_BREAKS)) break;
+                    const auto re = reconstruct_prog_ecs(pj, sc, pad_one, own);
+                    if (re.size() != orig_len) { attempt |= 1; continue; }
                     std::vector<std::pair<uint32_t, uint8_t>> fx;
-                    if (std::memcmp(re_ecs.data(), jpg_data + sc.ecs_start, orig_len) != 0) {
-                        for (size_t i = 0; i < orig_len; ++i) {
-                            if (re_ecs[i] != jpg_data[sc.ecs_start + i]) {
-                                fx.emplace_back(uint32_t(i), jpg_data[sc.ecs_start + i]);
-                                if (fx.size() > MAX_PROG_FIXES_PER_SCAN) break;
-                            }
-                        }
+                    for (size_t j = 0; j < orig_len && fx.size() <= MAX_PROG_FIXES_PER_SCAN; ++j) {
+                        if (re[j] != jpg_data[sc.ecs_start + j]) fx.emplace_back(uint32_t(j), jpg_data[sc.ecs_start + j]);
                     }
-                    if (fx.size() <= MAX_PROG_FIXES_PER_SCAN) {
-                        if (!matched || fx.size() < best_fixes.size()) {
-                            matched = true;
-                            best_pad_one = pad_one;
-                            best_fixes = std::move(fx);
-                            if (best_fixes.empty()) break;
-                        }
-                    }
+                    if (fx.size() > MAX_PROG_FIXES_PER_SCAN || (matched && fx.size() >= scan_fixes[s].size())) continue;
+                    matched = true;
+                    sc.own_breaks = own;
+                    pads[s] = pad_one;
+                    scan_fixes[s] = std::move(fx);
+                    if (scan_fixes[s].empty()) break;
                 }
-
-                if (!matched || total_fixes + best_fixes.size() > MAX_PROG_FIXES_TOTAL) {
-                    prog_ok = false;
-                    break;
-                }
-                if (best_pad_one) pad_ones_mask |= (1ULL << s);
-                total_fixes += best_fixes.size();
-                scan_fixes[s] = std::move(best_fixes);
+                if (!matched) all_match = false;
+            });
+            prog_ok = all_match;
+            for (size_t s = 0; s < pj.scans.size(); ++s) {
+                total_fixes += scan_fixes[s].size();
+                pad_ones_mask |= uint64_t(pads[s]) << s;
             }
+            prog_ok = prog_ok && total_fixes <= MAX_PROG_FIXES_TOTAL;
 
             if (prog_ok) {
-                std::vector<uint8_t> non_ecs;
-                non_ecs.reserve(len > total_ecs ? (len - total_ecs) : 64);
-                for (const auto& sc : pj.scans) {
-                    non_ecs.insert(non_ecs.end(), jpg_data + sc.pre_start, jpg_data + sc.pre_end);
-                }
-                non_ecs.insert(non_ecs.end(), jpg_data + pj.tail_start, jpg_data + len);
-
                 std::vector<uint8_t> p_out;
                 p_out.reserve(len);
                 p_out.insert(p_out.end(), MAGIC, MAGIC + 4);
@@ -1868,21 +2162,19 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
                         put_u32(p_out, fx.first);
                         p_out.push_back(fx.second);
                     }
+                    put_u16(p_out, uint16_t(sc.own_breaks ? sc.breaks.size() : 0));
+                    if (sc.own_breaks) for (const uint32_t b : sc.breaks) put_u32(p_out, b);
                 }
 
-                pj.base.ecs_start = 0;
-                pj.base.ecs_end = total_ecs;
-                bool coded = true;
-                try { encode_dct_stream(pj.base, non_ecs.data(), non_ecs.size(), p_out); } catch (const std::runtime_error&) { coded = false; }
-
-                if (coded && p_out.size() < raw_out.size()) {
+                if (coded_ok) put_bands(coded, p_out);
+                if (coded_ok && p_out.size() < 9 + len) {
                     if (out_stats) {
                         out_stats->recompressed = true;
                         out_stats->sof_marker = pj.base.sof_marker;
                         out_stats->width = pj.base.W;
                         out_stats->height = pj.base.H;
                         out_stats->orig_bytes = len;
-                        out_stats->ecs_bytes = total_ecs;
+                        out_stats->ecs_bytes = pj.base.ecs_end;
                         out_stats->out_bytes = p_out.size();
                     }
                     return p_out;
@@ -1891,6 +2183,12 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
         }
     }
 
+    // Mode 0: the file as it is, or packed like a header if that helps
+    std::vector<uint8_t> raw_out;
+    raw_out.reserve(9 + len);
+    raw_out.insert(raw_out.end(), MAGIC, MAGIC + 4);
+    raw_out.push_back(0);
+    compress_aux(jpg_data, uint32_t(len), raw_out);
     if (out_stats) {
         out_stats->recompressed = false;
         out_stats->sof_marker = jp.sof_marker;
@@ -1904,8 +2202,8 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
 }
 
 std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
-    if (!blob || len < 9) throw std::runtime_error("LLJ2 blob too short");
-    if (std::memcmp(blob, MAGIC, 4) != 0) throw std::runtime_error("Not an LLJ2 stream");
+    if (!blob || len < 9) throw std::runtime_error("LLJ3 blob too short");
+    if (std::memcmp(blob, MAGIC, 4) != 0) throw std::runtime_error("Not an LLJ3 stream");
     const uint8_t* p = blob + 4;
     const uint8_t* end = blob + len;
     uint8_t mode = *p++;
@@ -1916,12 +2214,12 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
         return raw;
     }
     if (mode == 2) {
-        if (end - p < 10) throw std::runtime_error("LLJ2 truncated mode=2 header");
+        if (end - p < 10) throw std::runtime_error("LLJ3 truncated mode=2 header");
         uint16_t num_scans = get_u16(p); p += 2;
         uint64_t pad_ones_mask = uint64_t(get_u32(p)); p += 4;
         pad_ones_mask |= (uint64_t(get_u32(p)) << 32); p += 4;
         if (num_scans == 0 || num_scans > MAX_PROG_SCANS) {
-            throw std::runtime_error("LLJ2 invalid progressive scan count");
+            throw std::runtime_error("LLJ3 invalid progressive scan count");
         }
 
         std::vector<uint8_t> non_ecs;
@@ -1929,20 +2227,21 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
 
         std::vector<uint32_t> pre_lens(num_scans);
         std::vector<std::vector<std::pair<uint32_t, uint8_t>>> scan_fixes(num_scans);
+        std::vector<std::vector<uint32_t>> scan_breaks(num_scans);
         size_t total_pre = 0;
         size_t total_fixes = 0;
         for (uint16_t s = 0; s < num_scans; ++s) {
-            if (end - p < 6) throw std::runtime_error("LLJ2 truncated progressive scan meta");
+            if (end - p < 6) throw std::runtime_error("LLJ3 truncated progressive scan meta");
             uint32_t plen = get_u32(p); p += 4;
             uint16_t nfix = get_u16(p); p += 2;
             if (nfix > MAX_PROG_FIXES_PER_SCAN || total_fixes + nfix > MAX_PROG_FIXES_TOTAL) {
-                throw std::runtime_error("LLJ2 progressive fixup count out of bounds");
+                throw std::runtime_error("LLJ3 progressive fixup count out of bounds");
             }
             if (size_t(end - p) < size_t(nfix) * 5) {
-                throw std::runtime_error("LLJ2 truncated progressive fixup entries");
+                throw std::runtime_error("LLJ3 truncated progressive fixup entries");
             }
             if (plen > non_ecs.size() - total_pre) {
-                throw std::runtime_error("LLJ2 progressive prefix length out of bounds");
+                throw std::runtime_error("LLJ3 progressive prefix length out of bounds");
             }
             pre_lens[s] = plen;
             total_pre += plen;
@@ -1953,6 +2252,10 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
                 scan_fixes[s].emplace_back(off, val);
             }
             total_fixes += nfix;
+            if (end - p < 2) throw std::runtime_error("LLJ3 truncated progressive scan meta");
+            const uint16_t nbreaks = get_u16(p); p += 2;
+            if (size_t(end - p) < size_t(nbreaks) * 4) throw std::runtime_error("LLJ3 truncated progressive runs");
+            for (uint16_t i = 0; i < nbreaks; ++i, p += 4) scan_breaks[s].push_back(get_u32(p));
         }
 
         // Re-parse markers across each scan prefix in non_ecs
@@ -1972,47 +2275,47 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
             size_t pos = p_start;
             if (s == 0) {
                 if (p_end - p_start < 4 || non_ecs[pos] != 0xFF || non_ecs[pos + 1] != 0xD8) {
-                    throw std::runtime_error("LLJ2 corrupt progressive SOI");
+                    throw std::runtime_error("LLJ3 corrupt progressive SOI");
                 }
                 pos += 2;
             }
             bool seen_sos = false;
             while (pos + 1 < p_end) {
-                if (non_ecs[pos] != 0xFF) throw std::runtime_error("LLJ2 corrupt progressive marker sync");
+                if (non_ecs[pos] != 0xFF) throw std::runtime_error("LLJ3 corrupt progressive marker sync");
                 while (pos < p_end && non_ecs[pos] == 0xFF) ++pos;
-                if (pos >= p_end) throw std::runtime_error("LLJ2 truncated progressive marker");
+                if (pos >= p_end) throw std::runtime_error("LLJ3 truncated progressive marker");
                 uint8_t m = non_ecs[pos++];
                 if (m == 0x00 || m == 0xD8 || m == 0xD9 || (m >= 0xD0 && m <= 0xD7)) {
-                    throw std::runtime_error("LLJ2 unexpected marker in progressive prefix");
+                    throw std::runtime_error("LLJ3 unexpected marker in progressive prefix");
                 }
-                if (pos + 2 > p_end) throw std::runtime_error("LLJ2 truncated progressive segment length");
+                if (pos + 2 > p_end) throw std::runtime_error("LLJ3 truncated progressive segment length");
                 uint16_t L = (uint16_t(non_ecs[pos]) << 8) | non_ecs[pos + 1];
-                if (L < 2 || pos + L > p_end) throw std::runtime_error("LLJ2 invalid progressive segment length");
+                if (L < 2 || pos + L > p_end) throw std::runtime_error("LLJ3 invalid progressive segment length");
                 const uint8_t* seg = non_ecs.data() + pos + 2;
                 size_t slen = L - 2;
 
                 if (m == 0xC2) {
                     if (seen_sof || !parse_sof_segment(seg, slen, m, pj.base)) {
-                        throw std::runtime_error("LLJ2 invalid SOF2 header");
+                        throw std::runtime_error("LLJ3 invalid SOF2 header");
                     }
                     seen_sof = true;
                 } else if (m == 0xDD) {
-                    if (slen != 2) throw std::runtime_error("LLJ2 corrupt progressive DRI");
+                    if (slen != 2) throw std::runtime_error("LLJ3 corrupt progressive DRI");
                     cur_ri = (uint16_t(seg[0]) << 8) | seg[1];
                 } else if (m == 0xC4) {
                     size_t off = 0;
                     while (off < slen) {
-                        if (off + 17 > slen) throw std::runtime_error("LLJ2 corrupt progressive DHT");
+                        if (off + 17 > slen) throw std::runtime_error("LLJ3 corrupt progressive DHT");
                         uint8_t info = seg[off++];
                         int tc = info >> 4, th = info & 0xF;
-                        if (tc > 1 || th > 3) throw std::runtime_error("LLJ2 invalid progressive DHT index");
+                        if (tc > 1 || th > 3) throw std::runtime_error("LLJ3 invalid progressive DHT index");
                         uint8_t bits[17]{};
                         int nvals = 0;
                         for (int l = 1; l <= 16; ++l) { bits[l] = seg[off++]; nvals += bits[l]; }
-                        if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ2 corrupt progressive DHT body");
-                        if (pj.huff_pool.size() >= 256) throw std::runtime_error("LLJ2 too many progressive DHT tables");
+                        if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ3 corrupt progressive DHT body");
+                        if (pj.huff_pool.size() >= 256) throw std::runtime_error("LLJ3 too many progressive DHT tables");
                         HuffTable ht;
-                        if (!ht.build(bits, seg + off, nvals)) throw std::runtime_error("LLJ2 invalid progressive Huffman table");
+                        if (!ht.build(bits, seg + off, nvals)) throw std::runtime_error("LLJ3 invalid progressive Huffman table");
                         int idx = int(pj.huff_pool.size());
                         pj.huff_pool.push_back(ht);
                         if (tc == 0) cur_dc_id[th] = idx;
@@ -2020,62 +2323,65 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
                         off += nvals;
                     }
                 } else if (m == 0xDA) {
-                    if (!seen_sof || pos + L != p_end) throw std::runtime_error("LLJ2 invalid progressive SOS boundary");
+                    if (!seen_sof || pos + L != p_end) throw std::runtime_error("LLJ3 invalid progressive SOS boundary");
                     ProgScan sc;
                     if (!validate_prog_scan_header(pj, seg, slen, cur_dc_id, cur_ac_id, cur_ri, sc)) {
-                        throw std::runtime_error("LLJ2 invalid progressive SOS header");
+                        throw std::runtime_error("LLJ3 invalid progressive SOS header");
                     }
                     sc.pre_start = p_start;
                     sc.pre_end = p_end;
-                    pj.scans.push_back(sc);
+                    sc.breaks = std::move(scan_breaks[s]);
+                    sc.own_breaks = !sc.breaks.empty();
+                    pj.scans.push_back(std::move(sc));
                     seen_sos = true;
                     break;
                 }
                 pos += L;
             }
-            if (!seen_sos) throw std::runtime_error("LLJ2 missing progressive SOS in prefix");
+            if (!seen_sos) throw std::runtime_error("LLJ3 missing progressive SOS in prefix");
         }
         if (!seen_sof || pj.scans.size() != num_scans) {
-            throw std::runtime_error("LLJ2 incomplete progressive header");
+            throw std::runtime_error("LLJ3 incomplete progressive header");
         }
 
-        decode_dct_stream(p, end, non_ecs.data(), non_ecs.size(), pj.base);
+        decode_dct_stream(p, end, non_ecs.data(), non_ecs.size(), pj.base, nullptr);
+        std::vector<std::vector<uint8_t>> scan_data(num_scans);
+        parallel_for(num_scans, [&](int s) { scan_data[size_t(s)] = reconstruct_prog_ecs(pj, pj.scans[size_t(s)], ((pad_ones_mask >> s) & 1ULL) != 0, pj.scans[size_t(s)].own_breaks); });
 
         size_t tail_len = non_ecs.size() - total_pre;
         std::vector<uint8_t> jpg;
-        if (non_ecs.size() > MAX_JPG_BYTES) throw std::runtime_error("LLJ2 output exceeds 256MB limit");
+        if (non_ecs.size() > MAX_JPG_BYTES) throw std::runtime_error("LLJ3 output exceeds 256MB limit");
         jpg.reserve(non_ecs.size() + tail_len + 64);
 
         for (uint16_t s = 0; s < num_scans; ++s) {
             const auto& sc = pj.scans[s];
             jpg.insert(jpg.end(), non_ecs.begin() + ptrdiff_t(sc.pre_start), non_ecs.begin() + ptrdiff_t(sc.pre_end));
-            bool pad_one = ((pad_ones_mask >> s) & 1ULL) != 0;
-            auto ecs = reconstruct_prog_ecs(pj, sc, pad_one);
-            if (ecs.empty()) throw std::runtime_error("LLJ2 failed progressive ECS reconstruction");
+            auto& ecs = scan_data[s];
+            if (ecs.empty()) throw std::runtime_error("LLJ3 failed progressive ECS reconstruction");
             for (const auto& fx : scan_fixes[s]) {
-                if (fx.first >= ecs.size()) throw std::runtime_error("LLJ2 progressive fixup out of bounds");
+                if (fx.first >= ecs.size()) throw std::runtime_error("LLJ3 progressive fixup out of bounds");
                 ecs[fx.first] = fx.second;
             }
             if (jpg.size() > MAX_JPG_BYTES - ecs.size()) {
-                throw std::runtime_error("LLJ2 output exceeds 256MB limit");
+                throw std::runtime_error("LLJ3 output exceeds 256MB limit");
             }
             jpg.insert(jpg.end(), ecs.begin(), ecs.end());
         }
         if (jpg.size() > MAX_JPG_BYTES - tail_len) {
-            throw std::runtime_error("LLJ2 output exceeds 256MB limit");
+            throw std::runtime_error("LLJ3 output exceeds 256MB limit");
         }
         jpg.insert(jpg.end(), non_ecs.begin() + ptrdiff_t(total_pre), non_ecs.end());
         return jpg;
     }
-    if (mode != 1) throw std::runtime_error("Unsupported LLJ2 mode");
+    if (mode != 1) throw std::runtime_error("Unsupported LLJ3 mode");
 
     std::vector<uint8_t> hdr, tail;
     decompress_aux(p, end, hdr);
     decompress_aux(p, end, tail);
 
-    if (end - p < 2) throw std::runtime_error("LLJ2 truncated fixups");
+    if (end - p < 2) throw std::runtime_error("LLJ3 truncated fixups");
     uint16_t nfix = get_u16(p); p += 2;
-    if (size_t(end - p) < size_t(nfix) * 5) throw std::runtime_error("LLJ2 truncated fixup entries");
+    if (size_t(end - p) < size_t(nfix) * 5) throw std::runtime_error("LLJ3 truncated fixup entries");
     std::vector<std::pair<uint32_t, uint8_t>> fixes;
     fixes.reserve(nfix);
     for (uint16_t i = 0; i < nfix; ++i) {
@@ -2087,7 +2393,7 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
     // Re-parse header markers (SOF0/1, DHT, DRI, SOS) cleanly using hdr
     ParsedJpg jp;
     // Construct pseudo [hdr + dummy] to parse header metadata cleanly up to ecs_start
-    if (hdr.size() < 4 || hdr[0] != 0xFF || hdr[1] != 0xD8) throw std::runtime_error("LLJ2 corrupt JPEG header");
+    if (hdr.size() < 4 || hdr[0] != 0xFF || hdr[1] != 0xD8) throw std::runtime_error("LLJ3 corrupt JPEG header");
     size_t pos = 2;
     bool seen_sof = false, seen_sos = false;
     while (pos + 1 < hdr.size()) {
@@ -2098,26 +2404,26 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
         if (m == 0x00 || m == 0xD8 || (m >= 0xD0 && m <= 0xD7)) continue;
         if (pos + 2 > hdr.size()) break;
         uint16_t L = (uint16_t(hdr[pos]) << 8) | hdr[pos + 1];
-        if (L < 2 || pos + L > hdr.size()) throw std::runtime_error("LLJ2 corrupt header marker");
+        if (L < 2 || pos + L > hdr.size()) throw std::runtime_error("LLJ3 corrupt header marker");
         const uint8_t* seg = hdr.data() + pos + 2;
         size_t slen = L - 2;
         if (m == 0xC0 || m == 0xC1) {
-            if (seen_sof || slen < 6) throw std::runtime_error("LLJ2 corrupt SOF header");
+            if (seen_sof || slen < 6) throw std::runtime_error("LLJ3 corrupt SOF header");
             int prec = seg[0];
             int H = (int(seg[1]) << 8) | seg[2];
             int W = (int(seg[3]) << 8) | seg[4];
             int nf = seg[5];
             if (prec != 8 || H <= 0 || W <= 0 || (nf != 1 && nf != 3)) {
-                throw std::runtime_error("LLJ2 invalid SOF parameters");
+                throw std::runtime_error("LLJ3 invalid SOF parameters");
             }
-            if (slen != size_t(6 + 3 * nf)) throw std::runtime_error("LLJ2 invalid SOF length");
+            if (slen != size_t(6 + 3 * nf)) throw std::runtime_error("LLJ3 invalid SOF length");
             jp.sof_marker = m; jp.H = H; jp.W = W; jp.nf = nf;
             jp.max_hs = 1; jp.max_vs = 1;
             for (int c = 0; c < nf; ++c) {
                 uint8_t hv = seg[6 + 3 * c + 1];
                 int hs = hv >> 4, vs = hv & 0xF;
                 if (hs < 1 || hs > 4 || vs < 1 || vs > 4) {
-                    throw std::runtime_error("LLJ2 invalid SOF sampling factor");
+                    throw std::runtime_error("LLJ3 invalid SOF sampling factor");
                 }
                 jp.comp[c].id = seg[6 + 3 * c];
                 jp.comp[c].hs = uint8_t(hs); jp.comp[c].vs = uint8_t(vs);
@@ -2132,40 +2438,40 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
                 jp.comp[c].bh = jp.mcu_h * jp.comp[c].vs;
                 total_blks += uint64_t(jp.comp[c].bw) * uint64_t(jp.comp[c].bh);
             }
-            if (total_blks == 0 || total_blks > 4000000ULL) {
-                throw std::runtime_error("LLJ2 SOF block count out of bounds");
+            if (total_blks == 0 || total_blks > MAX_BLOCKS) {
+                throw std::runtime_error("LLJ3 SOF block count out of bounds");
             }
             seen_sof = true;
         } else if (m == 0xDD) {
-            if (slen != 2) throw std::runtime_error("LLJ2 corrupt DRI header");
+            if (slen != 2) throw std::runtime_error("LLJ3 corrupt DRI header");
             jp.restart_interval = (uint16_t(seg[0]) << 8) | seg[1];
         } else if (m == 0xC4) {
             size_t off = 0;
             while (off < slen) {
-                if (off + 17 > slen) throw std::runtime_error("LLJ2 corrupt DHT header");
+                if (off + 17 > slen) throw std::runtime_error("LLJ3 corrupt DHT header");
                 uint8_t info = seg[off++];
                 int tc = info >> 4, th = info & 0xF;
-                if (tc > 1 || th > 3) throw std::runtime_error("LLJ2 invalid DHT index");
+                if (tc > 1 || th > 3) throw std::runtime_error("LLJ3 invalid DHT index");
                 uint8_t bits[17]{};
                 int nvals = 0;
                 for (int l = 1; l <= 16; ++l) { bits[l] = seg[off++]; nvals += bits[l]; }
-                if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ2 corrupt DHT body");
+                if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ3 corrupt DHT body");
                 if (tc == 0) {
-                    if (!jp.dc_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ2 invalid DC Huffman table");
+                    if (!jp.dc_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ3 invalid DC Huffman table");
                 } else {
-                    if (!jp.ac_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ2 invalid AC Huffman table");
+                    if (!jp.ac_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ3 invalid AC Huffman table");
                 }
                 off += nvals;
             }
         } else if (m == 0xDA) {
-            if (!seen_sof || slen < 4) throw std::runtime_error("LLJ2 corrupt SOS header");
+            if (!seen_sof || slen < 4) throw std::runtime_error("LLJ3 corrupt SOS header");
             int ns = seg[0];
-            if (ns != jp.nf || slen != size_t(4 + 2 * ns)) throw std::runtime_error("LLJ2 invalid SOS length");
+            if (ns != jp.nf || slen != size_t(4 + 2 * ns)) throw std::runtime_error("LLJ3 invalid SOS length");
             for (int c = 0; c < ns; ++c) {
                 uint8_t tdta = seg[1 + 2 * c + 1];
                 int td = tdta >> 4, ta = tdta & 0xF;
                 if (td > 3 || ta > 3 || !jp.dc_tab[td].valid || !jp.ac_tab[ta].valid) {
-                    throw std::runtime_error("LLJ2 invalid SOS Huffman table index");
+                    throw std::runtime_error("LLJ3 invalid SOS Huffman table index");
                 }
                 jp.comp[c].td = uint8_t(td);
                 jp.comp[c].ta = uint8_t(ta);
@@ -2175,13 +2481,15 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
         }
         pos += L;
     }
-    if (!seen_sof || !seen_sos) throw std::runtime_error("LLJ2 missing SOF/SOS in header");
+    if (!seen_sof || !seen_sos) throw std::runtime_error("LLJ3 missing SOF/SOS in header");
 
-    decode_dct_stream(p, end, hdr.data(), hdr.size(), jp);
-    auto ecs = reconstruct_ecs(jp);
-    if (ecs.empty()) throw std::runtime_error("LLJ2 failed ECS Huffman reconstruction");
+    jp.ecs_end = len * 5 / 4; // a guess, only used to reserve memory
+    std::unique_ptr<Rebuild> rebuild;
+    decode_dct_stream(p, end, hdr.data(), hdr.size(), jp, &rebuild);
+    auto ecs = rebuild->finish();
+    if (ecs.empty()) throw std::runtime_error("LLJ3 failed ECS Huffman reconstruction");
     for (const auto& fx : fixes) {
-        if (fx.first >= ecs.size()) throw std::runtime_error("LLJ2 fixup out of bounds");
+        if (fx.first >= ecs.size()) throw std::runtime_error("LLJ3 fixup out of bounds");
         ecs[fx.first] = fx.second;
     }
 

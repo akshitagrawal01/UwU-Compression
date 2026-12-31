@@ -123,6 +123,11 @@ public:
         else put_as<uint16_t>(bx, by, bw, bh, color, cstep, alpha, astep);
     }
 
+    // The memory of the result, if it takes 8-bit RGB pixels of the whole w x h image as they are.
+    uint8_t* direct_rgb(int w, int h) {
+        return !x_ && !y_ && w_ == w && h_ == h && nc_ == 3 && depth_ == 8 && in_max_ == 255 && !gray_ && !bgr_ ? buf_.get() : nullptr;
+    }
+
     void finish(uwu_image& out) {
         out.width = w_;
         out.height = h_;
@@ -502,8 +507,15 @@ void render(const File& f, size_t len, int frame, const Rect* want, uint64_t max
         return;
     }
     const auto* alph = f.find("ALPH");
-    const Block b = decode_block(head, f.need("IMG ").v, alph ? alph->v : View{}, int(head.W), int(head.H), 0);
+    const View img = f.need("IMG ").v;
     Sink sink(head, r.x, r.y, r.w, r.h, flags);
+    uint8_t* const direct = alph ? nullptr : sink.direct_rgb(int(head.W), int(head.H));
+    if (direct && codec_payload::kind(img.data, img.size) == Kind::LL) {
+        codec_ll::decode_to(img.data, img.size, int(head.H), int(head.W), direct);
+        sink.finish(out);
+        return;
+    }
+    const Block b = decode_block(head, img, alph ? alph->v : View{}, int(head.W), int(head.H), 0);
     put_block(sink, head, b, 0, 0);
     sink.finish(out);
 }
@@ -887,12 +899,38 @@ std::vector<uint8_t> unpack_jpeg(const uint8_t* blob, size_t len) {
 
 void info(const uint8_t* blob, size_t len, uwu_image& out) {
     clear(out);
-    fill_info(codec_box::parse(blob, len), out);
+    fill_info(codec_box::parse(blob, len, false), out);
 }
 
 void decode(const uint8_t* blob, size_t len, int frame, uint64_t max_pixels, uint32_t flags, uwu_image& out) {
     clear(out);
     render(codec_box::parse(blob, len), len, frame, nullptr, max_pixels, flags, out);
+}
+
+int parts(const uint8_t* blob, size_t len, uint64_t max_pixels, uint32_t flags, uwu_image& out) {
+    clear(out);
+    const File f = codec_box::parse(blob, len);
+    fill_info(f, out);
+    const Header& h = f.head;
+    if (h.kind != FileKind::Image || h.depth != 8 || h.channels != 3) return 1;
+    check_size(uint64_t(h.W) * h.H, len, max_pixels, flags);
+    const View v = f.need("IMG ").v;
+    check_dims(v, int(h.W), int(h.H));
+    return codec_payload::kind(v.data, v.size) == Kind::LL ? codec_ll::stripes(v.data, v.size) : 1;
+}
+
+void decode_part(const uint8_t* blob, size_t len, int part, uint32_t flags, uwu_image& out, int& y) {
+    clear(out);
+    const File f = codec_box::parse(blob, len, false); // parts() has checked it
+    const View v = f.need("IMG ").v;
+    if (f.head.kind != FileKind::Image || f.head.depth != 8 || f.head.channels != 3 || codec_payload::kind(v.data, v.size) != Kind::LL)
+        throw std::invalid_argument("This file has no parts");
+    fill_info(f, out);
+    int rows = 0, w = 0;
+    const auto rgb = codec_ll::decode_stripe(v.data, v.size, part, y, rows, w);
+    Sink sink(f.head, 0, 0, w, rows, flags);
+    sink.put(0, 0, w, rows, rgb.data(), 3, static_cast<const uint8_t*>(nullptr), 0);
+    sink.finish(out);
 }
 
 void decode_region(const uint8_t* blob, size_t len, int x, int y, int w, int h, uint64_t max_pixels,

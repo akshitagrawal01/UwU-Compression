@@ -30,7 +30,8 @@ if (result.type === 'image') {
 **Limits.** Images above 64 million pixels are refused, and so are tiny files that claim to be larger than 16 million pixels.
 For your own files use `{ trusted: true }` (up to 256 million pixels) or set `maxPixels`. WebAssembly memory ends at 2 GB, so very large images can still fail.
 
-**Speed.** Decoding uses one thread and blocks while it runs. In a web page, call it from a worker.
+**Speed.** Large lossless pictures are decoded by up to 8 workers (`parts.js`), when the page may start workers. No special headers are needed.
+Everything else uses one thread and blocks while it runs, so in a web page call the decoder from a worker.
 
 ## Making .uwu files
 

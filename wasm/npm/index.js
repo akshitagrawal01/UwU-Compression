@@ -5,6 +5,8 @@ import { encodePng } from './png.js';
 const SIGNATURE = 'UWU1';  // every .uwu file starts with it
 const FIELDS = 8;            // numbers per picture, see put() in codec_wasm.cpp
 const HAS_ICC = 2, HAS_EXIF = 4, IS_JPEG = 256; // flags of cpp/uwu_any.h
+const MAX_WORKERS = 8;
+const MIN_WORKER_BYTES = 300000; // starting workers takes longer than decoding a small file
 const MAX_ANIMATION_PIXELS = 1e9; // all frames together; longer animations are shown as a still picture
 
 let modulePromise = null;
@@ -75,7 +77,57 @@ function takePicture(M, outPtr) {
   }
 }
 
-function decodeFirst(bytes, { maxPixels = 0, trusted = false } = {}) {
+// Large lossless pictures come in parts that do not need each other. Each worker (parts.js) decodes one after the
+// other. Returns null when the picture has to be decoded here: one part, no workers, or a worker failed.
+async function decodeInWorkers(bytes, maxPixels, trusted) {
+  const cores = Math.min(globalThis.navigator?.hardwareConcurrency || 1, MAX_WORKERS);
+  if (cores < 2) return null;
+  const { count, width, height, flags } = await withFile(bytes, (M, file, length, out) => {
+    const n = M._wasm_parts(file, length, maxPixels, trusted ? 1 : 0, out);
+    if (n < 0) throw lastError(M);
+    const info = M.HEAPU32.slice(out >> 2, (out >> 2) + FIELDS);
+    return { count: n, width: info[0], height: info[1], flags: info[4] };
+  });
+  if (count < 2) return null;
+
+  const workers = [];
+  try {
+    const data = new Uint8ClampedArray(width * height * 4);
+    let next = 0, left = count;
+    await new Promise((resolve, reject) => {
+      for (let i = Math.min(cores, count); i > 0; i--) {
+        const worker = new Worker(new URL('./parts.js', import.meta.url), { type: 'module' });
+        workers.push(worker);
+        worker.onerror = reject;
+        worker.onmessage = ({ data: { ready, error, y, rows } }) => {
+          if (error) return reject(new Error(error));
+          if (!ready) {
+            data.set(rows, y * width * 4);
+            if (--left === 0) return resolve();
+          }
+          if (next < count) worker.postMessage({ part: next++ });
+          else worker.terminate();
+        };
+        worker.postMessage({ options: moduleOptions, bytes });
+      }
+    });
+    return { picture: { type: 'image', width, height, data, frameCount: 1, loopCount: 0, duration: 0 }, flags };
+  } catch {
+    return null;
+  } finally {
+    for (const worker of workers) worker.terminate();
+  }
+}
+
+let lastInWorkers = Promise.resolve(); // one picture at a time, it uses all cores
+
+async function decodeFirst(bytes, { maxPixels = 0, trusted = false } = {}) {
+  if (typeof Worker !== 'undefined' && bytes.length >= MIN_WORKER_BYTES) {
+    const turn = lastInWorkers.then(() => decodeInWorkers(bytes, maxPixels, trusted));
+    lastInWorkers = turn.catch(() => {});
+    const result = await turn;
+    if (result) return result;
+  }
   return withFile(bytes, (M, file, length, out) => {
     if (M._wasm_decode(file, length, maxPixels, trusted ? 1 : 0, out) !== 0) throw lastError(M);
     return takePicture(M, out);

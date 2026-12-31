@@ -1,17 +1,27 @@
 #pragma once
-// Context-mixing coder for the quantized DCT blocks of a JPEG file. One template does both directions, so the
-// encoder and the decoder cannot drift apart. Integer arithmetic only: every platform makes the same bytes.
+// Coder for the quantized DCT blocks of a JPEG file. One template does both directions, so the encoder and the decoder
+// cannot drift apart. Integer arithmetic only: every platform makes the same bytes.
+//
+// Every size is one symbol of 16. Its probabilities are the mean of up to four adaptive tables, picked by an estimate of
+// the size from the blocks around it and the coefficients before it. No table depends on the symbol coded just before, so
+// the processor can work on several coefficients at once.
+#include "codec_jpeg_model.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define CODEC_JPEG_INLINE __forceinline
+#else
+#define CODEC_JPEG_INLINE inline __attribute__((always_inline)) // the coder state has to stay in registers
 #endif
 
 namespace codec_jpeg_ctx {
@@ -27,223 +37,220 @@ constexpr int BASIS[8][8] = {
     {2896, -2896, -2896, 2896, 2896, -2896, -2896, 2896}, {2276, -4017, 799, 3406, -3406, -799, 4017, -2276},
     {1567, -3784, 3784, -1567, -1567, 3784, -3784, 1567}, {799, -2276, 3406, -4017, 4017, -3406, 2276, -799}};
 
-// ---------------------------------------------------------------- arithmetic coder (32-bit range, carry-safe)
+// ---------------------------------------------------------------- range coder, 64 bits, whole bytes
+inline uint64_t big_endian(uint64_t v) {
+    if constexpr (std::endian::native == std::endian::big) return v;
+#if defined(_MSC_VER) && !defined(__clang__)
+    return _byteswap_uint64(v);
+#else
+    return __builtin_bswap64(v);
+#endif
+}
+inline uint64_t load_be(const uint8_t* p) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    return big_endian(v);
+}
+inline void store_be(uint8_t* p, uint64_t v) {
+    v = big_endian(v);
+    std::memcpy(p, &v, 8);
+}
+
+// The range has 16 bits and is shifted up after each symbol, so that eight or sixteen limits fit one vector and nothing is divided.
+// Bits that cannot be predicted go to a second stream, which starts at the end of the data and runs backwards.
 struct Encoder {
     static constexpr bool ENC = true;
-    uint64_t low = 0;
-    uint32_t range = 0xFFFFFFFFU;
-    uint8_t cache = 0;
-    uint64_t pending = 1;
-    std::vector<uint8_t> out;
-    void shift_low() {
-        if (uint32_t(low) < 0xFF000000U || (low >> 32) != 0) {
-            uint8_t t = cache;
-            do {
-                out.push_back(uint8_t(t + uint8_t(low >> 32)));
-                t = 0xFF;
-            } while (--pending != 0);
-            cache = uint8_t(uint32_t(low) >> 24);
-        }
-        ++pending;
-        low = uint32_t(low) << 8;
+    uint64_t low = 0; // its first `shift` bits belong to a byte that is already begun
+    uint32_t range = 65535;
+    int shift = 0, raw_shift = 0;
+    uint64_t raw_bits = 0;
+    size_t n = 0, raw_n = 0;
+    std::vector<uint8_t> out, plain;
+    explicit Encoder(size_t expected) { out.resize(expected + 4096); plain.resize(expected / 4 + 4096); }
+    void room(size_t k) {
+        if (out.size() < n + k) out.resize(out.size() * 3 / 2 + k);
+        if (plain.size() < raw_n + k) plain.resize(plain.size() * 3 / 2 + k);
     }
-    int code(uint32_t p1, int bit) { // p1: probability of a 1, 1..65535
-        const uint32_t bound = (range >> 16) * p1;
-        if (bit) range = bound;
-        else { low += bound; range -= bound; }
-        while (range < (1U << 24)) { range <<= 8; shift_low(); }
-        return bit;
+    void carry() { for (size_t i = n; i-- > 0 && ++out[i] == 0;) {} }
+    CODEC_JPEG_INLINE void put(uint32_t from, uint32_t size) {
+        const uint64_t add = uint64_t(from) << (48 - shift);
+        low += add;
+        if (low < add) [[unlikely]] carry();
+        store_be(out.data() + n, low);
+        const int d = std::countl_zero(size) - 16;
+        range = size << d;
+        shift += d;
+        n += size_t(shift >> 3);
+        low <<= shift & 24;
+        shift &= 7;
     }
-    void finish() { for (int i = 0; i < 5; ++i) shift_low(); }
+    CODEC_JPEG_INLINE int bit(uint32_t p1, int b) { // p1: probability of a 1, of 65536
+        const uint32_t r = range * p1 >> 16, zero = uint32_t(b) - 1; // all ones if b = 0
+        put(r & zero, r + ((range - 2 * r) & zero));
+        return b;
+    }
+    CODEC_JPEG_INLINE uint32_t raw(uint32_t v, int bits) { // bits <= 24
+        raw_bits |= uint64_t(v) << raw_shift;
+        for (int i = 0; i < 4; ++i) plain[raw_n + size_t(i)] = uint8_t(raw_bits >> 8 * i);
+        raw_shift += bits;
+        raw_n += size_t(raw_shift >> 3);
+        raw_bits >>= raw_shift & 56;
+        raw_shift &= 7;
+        return v;
+    }
+    void finish() {
+        room(8);
+        store_be(out.data() + n, low);
+        plain[raw_n] = uint8_t(raw_bits);
+        out.resize(n + 3);
+        out.insert(out.end(), plain.rend() - ptrdiff_t(raw_n + (raw_shift > 0)), plain.rend());
+    }
 };
 
 struct Decoder {
     static constexpr bool ENC = false;
-    const uint8_t* p;
-    const uint8_t* end;
-    uint32_t range = 0xFFFFFFFFU, value = 0;
-    int missing = 0;
-    Decoder(const uint8_t* d, size_t n) : p(d), end(d + n) { for (int i = 0; i < 5; ++i) value = (value << 8) | next(); }
-    uint8_t next() {
-        if (p < end) return *p++;
-        if (++missing > 8) throw std::runtime_error("LLJ2: the data ends too early");
-        return 0;
+    static constexpr size_t PAD = 4096; // zeros on both sides: one block never reads further than room() looks ahead
+    std::vector<uint8_t> data;
+    const uint8_t *p, *end, *raw_p, *begin;
+    uint64_t value;
+    uint32_t range = 65535;
+    int valid = 64, raw_shift = 0; // bits in value
+    Decoder(const uint8_t* d, size_t n) {
+        data.resize(n + 2 * PAD);
+        begin = data.data() + PAD;
+        std::copy(d, d + n, data.begin() + ptrdiff_t(PAD));
+        end = raw_p = begin + n;
+        value = load_be(begin);
+        p = begin + 8;
     }
-    int code(uint32_t p1, int) {
-        const uint32_t bound = (range >> 16) * p1;
-        int bit;
-        if (value < bound) { range = bound; bit = 1; }
-        else { value -= bound; range -= bound; bit = 0; }
-        while (range < (1U << 24)) { range <<= 8; value = (value << 8) | next(); }
-        return bit;
+    void room(size_t) const { if (p > end + 16 || raw_p < begin) throw std::runtime_error("LLJ3: the data ends too early"); }
+    CODEC_JPEG_INLINE uint32_t at() const { return uint32_t(value >> 48); }
+    CODEC_JPEG_INLINE void take(uint32_t from, uint32_t size) {
+        const int d = std::countl_zero(size) - 16;
+        range = size << d;
+        valid -= d;
+        value = (value - (uint64_t(from) << 48)) << d | load_be(p) >> (valid & 63);
+        p += (63 - valid) >> 3;
+        valid |= 56;
+    }
+    CODEC_JPEG_INLINE int bit(uint32_t p1, int) {
+        const uint32_t r = range * p1 >> 16;
+        const int b = at() < r;
+        const uint32_t zero = uint32_t(b) - 1;
+        take(r & zero, r + ((range - 2 * r) & zero));
+        return b;
+    }
+    CODEC_JPEG_INLINE uint32_t raw(uint32_t, int bits) {
+        const uint32_t v = uint32_t(load_be(raw_p - 8) >> raw_shift) & ((1U << bits) - 1);
+        raw_shift += bits;
+        raw_p -= raw_shift >> 3;
+        raw_shift &= 7;
+        return v;
     }
 };
 
 // ---------------------------------------------------------------- probabilities
-constexpr int R0 = 20480; // learning rate of a new counter, of 32768
-constexpr int RMIN = 270; // lowest learning rate
-constexpr int RK = 26000; // how fast the rate falls, of 32768
-constexpr int EK = 6; // smaller: the weights learn faster
-constexpr int NC = 7;      // contexts per decision; a constant is the eighth input
-constexpr int P_BITS = 16; // log2 of the counters per context
-
-// A counter: probability of a 1 in the upper 16 bits, learning rate (of 32768) in the lower. The rate falls with every
-// visit, roughly like 1/n, down to RMIN.
-using Slot = uint32_t;
-constexpr Slot FRESH = 32768U << 16 | R0;
-
-// 256 * log2(p / (1 - p)), with log2 taken as linear between powers of two: the exponent and mantissa bits of a float.
-inline int32_t log_bits(uint32_t v) {
-    const int e = 31 - __builtin_clz(v);
-    return int32_t(uint32_t(e + 127) << 23 | ((v << (23 - e)) & 0x7FFFFF));
-}
+// Adaptive distribution over 16 symbols: v[j] = 65536 * P(symbol <= j) for j < 15. v[15] counts the first visits down.
+struct alignas(32) Row { uint16_t v[16]; };
+constexpr int VISITS = 127, SLOWEST = 125; // the learning rate falls like 1 / visits, down to 1 / SLOWEST
 
 struct Tables {
-    uint16_t squash[8192]; // input: 256 * log2(p / (1 - p)) + 4096, output: 16-bit probability
+    Row rate[VISITS + 1], flip[16], floor, last;
     Tables() {
-        // 2^(-1/256) by repeated multiplication in fixed point: the same table on every platform.
-        constexpr uint64_t ONE = 1ULL << 30;
-        uint64_t e = ONE;
-        for (int i = 0; i < 4096; ++i) {
-            const uint32_t p = uint32_t((65536ULL * ONE + (ONE + e) / 2) / (ONE + e));
-            squash[4096 + i] = uint16_t(std::min<uint32_t>(p, 65535 - 16));
-            squash[4095 - i] = uint16_t(65536 - squash[4096 + i]);
-            e = (e * 1070838475ULL + (ONE >> 1)) >> 30;
-        }
+        for (int c = 0; c <= VISITS; ++c) for (int j = 0; j < 16; ++j) rate[c].v[j] = j == 15 ? 0 : uint16_t(65536 * 2 / std::min((VISITS - c) * 2 + 3, 2 * SLOWEST));
+        for (int s = 0; s < 16; ++s) for (int j = 0; j < 16; ++j) flip[s].v[j] = j >= s && j < 15 ? 0xFFFF : 0;
+        for (int j = 0; j < 16; ++j) { floor.v[j] = uint16_t(4 * (j + 1)); last.v[j] = j == 15 ? 0xFFFF : 0; }
     }
 };
 inline const Tables TABLES;
 
-template <class Coder>
-struct Model {
-    static constexpr bool ENC = Coder::ENC;
-    static constexpr int SEL_A = 4096, SEL_B = 2048, ONE_W = 8192; // weights: 8192 = 1.0
-    Coder& rc;
-    std::vector<Slot> slot_mem = std::vector<Slot>((size_t(NC) << P_BITS) + 16, FRESH);
-    Slot* slots = reinterpret_cast<Slot*>((reinterpret_cast<uintptr_t>(slot_mem.data()) + 63) & ~uintptr_t(63));
-    uint32_t base[NC]{};
-    std::vector<int16_t> wa = std::vector<int16_t>(size_t(SEL_A) * 8, int16_t(ONE_W / 4)), wb = std::vector<int16_t>(size_t(SEL_B) * 8, int16_t(ONE_W / 4));
-    std::vector<uint16_t> apm = std::vector<uint16_t>(1024 * 33);
-    int sel_a = 0, sel_b = 0, sel_apm = 0;
-
-    explicit Model(Coder& c) : rc(c) {
-        for (int i = 0; i < 1024; ++i) for (int j = 0; j < 33; ++j) apm[size_t(i) * 33 + j] = TABLES.squash[std::min(8191, j * 256)];
-    }
-    // A context picks a 64-byte line of 16 counters; other lines hold the rarer decisions of the same symbol.
-    void ctx(int i, uint32_t v) {
-        const uint32_t h = (v + 1 + (uint32_t(i) << 28)) * 0x9E3779B1U;
-        base[i] = uint32_t(i) << P_BITS | ((h >> (32 - P_BITS)) & ~15U);
-        __builtin_prefetch(&slots[base[i]]);
-    }
-
-    // node: which decision inside the current symbol, below 64
-    int bit(int node, int b) {
-        const uint32_t off = uint32_t(node & 15) | (uint32_t(node >> 4) * 0x5A70U & ((1U << P_BITS) - 16));
-        Slot* const s0 = &slots[base[0] ^ off]; Slot* const s1 = &slots[base[1] ^ off]; Slot* const s2 = &slots[base[2] ^ off];
-        Slot* const s3 = &slots[base[3] ^ off]; Slot* const s4 = &slots[base[4] ^ off]; Slot* const s5 = &slots[base[5] ^ off];
-        Slot* const s6 = &slots[base[6] ^ off];
-        int16_t* const a = &wa[size_t((sel_a * 64 + node) & (SEL_A - 1)) * 8];
-        int16_t* const w = &wb[size_t((sel_b * 64 + node) & (SEL_B - 1)) * 8];
+template <class Coder, int N>
+CODEC_JPEG_INLINE int code_symbol(Coder& rc, Row* const (&t)[N], int s) {
+    static_assert(N >= 1 && N <= 4);
+    alignas(64) uint16_t limits[48];
+    uint16_t* const c = limits + 15; // c[j]: range * P(symbol < j); c[1] .. c[16] fill one vector
+    c[0] = 0;
 #if defined(__AVX2__)
-        const __m256i slot = _mm256_setr_epi32(int(*s0), int(*s1), int(*s2), int(*s3), int(*s4), int(*s5), int(*s6), int(32768U << 16));
-        const __m256i vp = _mm256_srli_epi32(slot, 16), vr = _mm256_and_si256(slot, _mm256_set1_epi32(0xFFFF));
-        // stretch: p is never 0 or 65536
-        const __m256i st = _mm256_srai_epi32(_mm256_sub_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(vp)), _mm256_castps_si256(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_set1_epi32(65536), vp)))), 15);
-        // trust: 1 - 1.6 * rate
-        const __m256i trust = _mm256_sub_epi32(_mm256_set1_epi32(32767), _mm256_srai_epi32(_mm256_mullo_epi32(vr, _mm256_set1_epi32(26214)), 14));
-        const __m128i st16 = _mm_packs_epi32(_mm256_castsi256_si128(st), _mm256_extracti128_si256(st, 1));
-        const __m128i tr16 = _mm_packs_epi32(_mm256_castsi256_si128(trust), _mm256_extracti128_si256(trust, 1));
-        const __m128i in = _mm_insert_epi16(_mm_mulhrs_epi16(st16, tr16), 256, 7);
-        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a)), vw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w));
-        __m128i t = _mm_hadd_epi32(_mm_madd_epi16(in, va), _mm_madd_epi16(in, vw));
-        t = _mm_srai_epi32(_mm_hadd_epi32(t, t), 13);
-        const int da = _mm_cvtsi128_si32(t), db = _mm_extract_epi32(t, 1);
+    const auto load = [](const Row& q) { return _mm256_load_si256(reinterpret_cast<const __m256i*>(&q)); };
+    __m256i p[N], x;
+    for (int i = 0; i < N; ++i) p[i] = load(*t[i]);
+    if constexpr (N == 1) x = p[0];
+    else if constexpr (N == 2) x = _mm256_avg_epu16(p[0], p[1]);
+    else if constexpr (N == 3) x = _mm256_avg_epu16(_mm256_avg_epu16(p[0], p[1]), p[2]);
+    else x = _mm256_avg_epu16(_mm256_avg_epu16(p[0], p[1]), _mm256_avg_epu16(p[2], p[3]));
+    x = _mm256_add_epi16(_mm256_mulhi_epu16(x, _mm256_set1_epi16(-64)), load(TABLES.floor));
+    x = _mm256_or_si256(_mm256_mulhi_epu16(x, _mm256_set1_epi16(int16_t(rc.range))), load(TABLES.last));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(c + 1), x);
+    c[16] = uint16_t(rc.range);
+    if constexpr (!Coder::ENC) {
+        const __m256i at = _mm256_set1_epi16(int16_t(rc.at()));
+        s = std::popcount(unsigned(_mm256_movemask_epi8(_mm256_cmpeq_epi16(_mm256_min_epu16(x, at), x)))) >> 1; // how many are <= at
+    }
 #else
-        Slot* const s[NC] = {s0, s1, s2, s3, s4, s5, s6};
-        int in[8];
-        for (int i = 0; i < NC; ++i) {
-            const uint32_t p = *s[i] >> 16, r = *s[i] & 0xFFFF;
-            const int st = (log_bits(p) - log_bits(65536 - p)) >> 15, trust = std::clamp(32767 - int(r * 26214U >> 14), -32768, 32767);
-            in[i] = (st * trust + 16384) >> 15;
-        }
-        in[7] = 256;
-        int da = 0, db = 0;
-        for (int i = 0; i < 8; ++i) { da += in[i] * a[i]; db += in[i] * w[i]; }
-        da >>= 13; db >>= 13;
+    const auto avg = [](unsigned a, unsigned b) { return (a + b + 1) >> 1; };
+    for (int j = 0; j < 15; ++j) {
+        unsigned x = t[0]->v[j];
+        if constexpr (N >= 2) x = avg(x, t[1]->v[j]);
+        if constexpr (N == 3) x = avg(x, t[2]->v[j]);
+        if constexpr (N == 4) x = avg(x, avg(t[2]->v[j], t[3]->v[j]));
+        c[j + 1] = uint16_t(((x * (65536 - 64) >> 16) + TABLES.floor.v[j]) * rc.range >> 16);
+    }
+    c[16] = uint16_t(rc.range);
+    if constexpr (!Coder::ENC) {
+        const unsigned at = rc.at();
+        s = 0;
+        for (int j = 1; j < 16; ++j) s += c[j] <= at;
+    }
 #endif
-        const int xa = std::clamp(da, -4095, 4095) + 4096, xb = std::clamp(db, -4095, 4095) + 4096;
-        const int x = (xa + xb) >> 1, fr = x & 255;
-        uint16_t* const q = &apm[size_t((sel_apm * 64 + node) & 1023) * 33 + size_t(x >> 8)];
-        const int pq = (q[0] * (256 - fr) + q[1] * fr) >> 8;
-        const int p = std::clamp((TABLES.squash[x] + pq + 1) >> 1, 32, 65536 - 32);
-        b = rc.code(uint32_t(p), b);
-        const int target = -b & 0xFFFF, full = b << 16;
-        const int ea = (full - TABLES.squash[xa] + (1 << (EK - 1))) >> EK, eb = (full - TABLES.squash[xb] + (1 << (EK - 1))) >> EK;
-        uint16_t& u = q[fr >> 7];
-        u = uint16_t(u + ((target - u) >> 6));
+    const uint32_t from = c[s], size = uint32_t(c[s + 1]) - from;
+    if constexpr (Coder::ENC) rc.put(from, size); else rc.take(from, size);
+    // Move every table towards the symbol. x ^ 0xFFFF turns "up to 65535" into "down to 0".
+    const Row& flip = TABLES.flip[s];
 #if defined(__AVX2__)
-        const __m128i in4 = _mm_slli_epi16(in, 3);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(a), _mm_adds_epi16(va, _mm_mulhrs_epi16(in4, _mm_set1_epi16(int16_t(ea)))));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(w), _mm_adds_epi16(vw, _mm_mulhrs_epi16(in4, _mm_set1_epi16(int16_t(eb)))));
-        // p += (target - p) * rate, kept inside 32..65503; rate -= rate^2 * RK, not below RMIN
-        const __m256i goal = _mm256_set1_epi32(b ? 65503 : 32);
-        const __m256i np = _mm256_add_epi32(vp, _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(goal, vp), vr), 15));
-        const __m256i dr = _mm256_mulhrs_epi16(_mm256_mulhrs_epi16(vr, vr), _mm256_set1_epi32(RK));
-        const __m256i nr = _mm256_max_epi32(_mm256_sub_epi32(vr, dr), _mm256_set1_epi32(RMIN));
-        const __m256i res = _mm256_or_si256(_mm256_slli_epi32(np, 16), nr);
-        const __m128i lo = _mm256_castsi256_si128(res), hi = _mm256_extracti128_si256(res, 1);
-        *s0 = uint32_t(_mm_cvtsi128_si32(lo)); *s1 = uint32_t(_mm_extract_epi32(lo, 1)); *s2 = uint32_t(_mm_extract_epi32(lo, 2)); *s3 = uint32_t(_mm_extract_epi32(lo, 3));
-        *s4 = uint32_t(_mm_cvtsi128_si32(hi)); *s5 = uint32_t(_mm_extract_epi32(hi, 1)); *s6 = uint32_t(_mm_extract_epi32(hi, 2));
+    const __m256i fl = load(flip), one = _mm256_set1_epi16(1);
+    for (int i = 0; i < N; ++i) {
+        const __m256i y = _mm256_xor_si256(p[i], fl), step = _mm256_add_epi16(_mm256_mulhi_epu16(y, load(TABLES.rate[t[i]->v[15]])), one);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(t[i]), _mm256_xor_si256(_mm256_subs_epu16(y, step), fl));
+    }
 #else
-        for (int i = 0; i < 8; ++i) {
-            const int in4 = int16_t(in[i] * 8);
-            a[i] = int16_t(std::clamp(a[i] + ((in4 * ea + 16384) >> 15), -32768, 32767));
-            w[i] = int16_t(std::clamp(w[i] + ((in4 * eb + 16384) >> 15), -32768, 32767));
+    for (int i = 0; i < N; ++i) {
+        const Row& rate = TABLES.rate[t[i]->v[15]];
+        for (int j = 0; j < 16; ++j) {
+            const unsigned y = unsigned(t[i]->v[j] ^ flip.v[j]), step = (y * rate.v[j] >> 16) + 1;
+            t[i]->v[j] = uint16_t((y > step ? y - step : 0) ^ flip.v[j]);
         }
-        const int goal = b ? 65503 : 32;
-        for (int i = 0; i < NC; ++i) {
-            const int p0 = int(*s[i] >> 16), r = int(*s[i] & 0xFFFF);
-            const int dr = (((r * r + 16384) >> 15) * RK + 16384) >> 15;
-            *s[i] = uint32_t(p0 + (((goal - p0) * r) >> 15)) << 16 | uint32_t(std::max(r - dr, RMIN));
-        }
+    }
 #endif
+    return s;
+}
+
+// Probability of a 1 in the upper 16 bits, learning rate (of 32768) in the lower.
+struct BitCounter {
+    uint32_t s = 32768U << 16 | 20000;
+    template <class Coder>
+    CODEC_JPEG_INLINE int code(Coder& rc, int b) {
+        const int p = int(s >> 16), r = int(s & 0xFFFF);
+        b = rc.bit(uint32_t(p), b);
+        s = uint32_t(p + (((36 + (-b & 65464) - p) * r) >> 15)) << 16 | uint32_t(std::max(r - ((r * r) >> 15), 400));
         return b;
     }
-
-    // One counter, no mixing: for decisions that are close to random.
-    std::vector<uint16_t> plain = std::vector<uint16_t>((3 * 64 + 1) * LOW_VALUES, 32768);
-    int cheap(int i, int b) {
-        uint16_t& p = plain[size_t(i)];
-        b = rc.code(p, b);
-        p = uint16_t(p + (((b ? 65503 : 32) - p) >> 6));
-        return b;
-    }
-
-    // Magnitude 0..: zero flag, unary exponent, then the bits below the top one.
-    static constexpr int LOW_VALUES = 256;
-    // place: component * 64 + coefficient
-    int magnitude(int v, int max_exp, int place) {
-        if (!bit(0, ENC ? v != 0 : 0)) return 0;
-        int e = 0;
-        const int ve = ENC ? 31 - __builtin_clz(unsigned(v)) : 0;
-        while (bit(1 + std::min(e, 11), ENC ? ve > e : 0)) {
-            if (++e > max_exp) throw std::runtime_error("LLJ2: bad value");
-        }
-        int r = 1;
-        if (e > 0) r = 2 + bit(14 + std::min(e, 9), ENC ? (v >> (e - 1)) & 1 : 0); // the bit below the top one
-        for (int i = e - 2; i >= 0; --i) {
-            // Pictures saved as JPEG twice use only some of the values, so the counter knows the exact value so far.
-            const int c = r < LOW_VALUES ? (place + 1) * LOW_VALUES + r : std::min(e, 15) * 16 + std::min(i, 15);
-            r = r * 2 + cheap(c, ENC ? (v >> i) & 1 : 0);
-        }
-        return r;
-    }
-    static constexpr int SIGN = 60;
 };
 
-inline int ilog(int v) { return v == 0 ? 0 : 32 - __builtin_clz(unsigned(v)); }
-// Finer: 0,1,2,3,4,5-6,7-8,... two steps per octave
-constexpr auto QLOG = [] {
+// Sizes 0 .. 7 have a symbol each, larger ones share a symbol and send their low bits.
+constexpr int FIRST[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 64, 128, 256};
+constexpr int LOW_BITS[16] = {0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 3, 5, 6, 7, 16};
+constexpr int16_t TYPICAL[16] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 13, 19, 27, 45, 90, 180, 360};
+constexpr auto SYMBOL = [] {
+    std::array<uint8_t, 256> t{};
+    for (int v = 0, s = 0; v < 256; ++v) { while (s < 15 && FIRST[s + 1] <= v) ++s; t[size_t(v)] = uint8_t(s); }
+    return t;
+}();
+inline int symbol(int v) { return v < 256 ? SYMBOL[size_t(v)] : 15; }
+
+inline int sign(int x) { return (x > 0) + 2 * (x < 0); }
+
+// 0, 1, 2, 3, then two steps per octave
+constexpr auto LOG = [] {
     std::array<uint8_t, 4096> t{};
     for (int v = 0; v < 4096; ++v) {
         int e = 0;
@@ -252,295 +259,541 @@ constexpr auto QLOG = [] {
     }
     return t;
 }();
-inline int qlog(int v) { return QLOG[size_t(std::min(v, 4095))]; }
+inline int log_step(int v, int most) { return std::min<int>(LOG[size_t(std::min(v, 4095))], most); }
 
+// Estimated size (64 = 1.0) -> 0 .. LEVELS - 1, two steps per octave: level n starts at 64 * (2^(n/2 - 4) - 0.06).
+constexpr int LEVELS = 28;
+constexpr int LEVEL_START[LEVELS] = {0,   2,   4,    7,    12,   19,   28,   41,   60,   87,    124,   177,   252,   358,
+                                     508, 720, 1020, 1444, 2044, 2892, 4092, 5789, 8188, 11581, 99999, 99999, 99999, 99999};
+constexpr auto LEVEL = [] {
+    std::array<uint8_t, 8192> t{};
+    for (int v = 0, n = 0; v < 8192; ++v) { while (n + 1 < LEVELS && LEVEL_START[n + 1] <= v) ++n; t[size_t(v)] = uint8_t(n); }
+    return t;
+}();
+inline int level(int e) { return LEVEL[size_t(std::min(e, 8191))]; }
+
+// ---------------------------------------------------------------- arithmetic on whole blocks (int16, raster order)
+inline int16_t sat16(int v) { return int16_t(std::clamp(v, -32768, 32767)); }
+
+#if defined(__AVX2__)
+inline __m128i load8(const int16_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)); }
+inline void store8(int16_t* p, __m128i v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(p), v); }
+inline void store8(int16_t* p, __m256i v) { store8(p, _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1))); }
+inline __m256i pairs(__m128i a, __m128i b) { return _mm256_set_m128i(_mm_unpackhi_epi16(a, b), _mm_unpacklo_epi16(a, b)); }
+inline __m256i weights(int a, int b) { return _mm256_set1_epi32(int(uint32_t(uint16_t(a)) | uint32_t(b) << 16)); }
+#endif
+
+inline void transpose(const int16_t* a, int16_t* o) {
+#if defined(__AVX2__)
+    __m128i t[8];
+    for (int i = 0; i < 4; ++i) {
+        t[2 * i] = _mm_unpacklo_epi16(load8(a + 16 * i), load8(a + 16 * i + 8));
+        t[2 * i + 1] = _mm_unpackhi_epi16(load8(a + 16 * i), load8(a + 16 * i + 8));
+    }
+    for (int h = 0; h < 2; ++h) {
+        const __m128i a0 = _mm_unpacklo_epi32(t[h], t[2 + h]), a1 = _mm_unpackhi_epi32(t[h], t[2 + h]);
+        const __m128i b0 = _mm_unpacklo_epi32(t[4 + h], t[6 + h]), b1 = _mm_unpackhi_epi32(t[4 + h], t[6 + h]);
+        store8(o + 32 * h, _mm_unpacklo_epi64(a0, b0));
+        store8(o + 32 * h + 8, _mm_unpackhi_epi64(a0, b0));
+        store8(o + 32 * h + 16, _mm_unpacklo_epi64(a1, b1));
+        store8(o + 32 * h + 24, _mm_unpackhi_epi64(a1, b1));
+    }
+#else
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) o[x * 8 + y] = a[y * 8 + x];
+#endif
+}
+
+// Inverse DCT, scaled by 8
+inline void inverse_dct(const int16_t* f, int16_t* px) {
+#if defined(__AVX2__)
+    static constexpr auto B = [] {
+        std::array<std::array<int16_t, 16>, 4> b{};
+        for (int p = 0; p < 4; ++p) for (int x = 0; x < 16; ++x) b[size_t(p)][size_t(x)] = int16_t(BASIS[2 * p + (x & 1)][x / 2]);
+        return b;
+    }();
+    __m128i t[8];
+    __m256i w[4];
+    for (int p = 0; p < 4; ++p) w[p] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B[size_t(p)].data()));
+    for (int v = 0; v < 8; ++v) {
+        const __m256i g = _mm256_broadcastsi128_si256(load8(f + 8 * v));
+        const __m256i a = _mm256_add_epi32(_mm256_madd_epi16(_mm256_shuffle_epi32(g, 0x00), w[0]), _mm256_madd_epi16(_mm256_shuffle_epi32(g, 0x55), w[1]));
+        const __m256i b = _mm256_add_epi32(_mm256_madd_epi16(_mm256_shuffle_epi32(g, 0xAA), w[2]), _mm256_madd_epi16(_mm256_shuffle_epi32(g, 0xFF), w[3]));
+        const __m256i s = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(a, b), _mm256_set1_epi32(1024)), 11);
+        t[v] = _mm_packs_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+    }
+    const __m256i a = pairs(t[0], t[2]), b = pairs(t[4], t[6]), c = pairs(t[1], t[3]), d = pairs(t[5], t[7]);
+    for (int y = 0; y < 4; ++y) { // odd frequencies change sign in the lower half
+        const __m256i e = _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(a, weights(BASIS[0][y], BASIS[2][y])), _mm256_madd_epi16(b, weights(BASIS[4][y], BASIS[6][y]))), _mm256_set1_epi32(2048));
+        const __m256i o = _mm256_add_epi32(_mm256_madd_epi16(c, weights(BASIS[1][y], BASIS[3][y])), _mm256_madd_epi16(d, weights(BASIS[5][y], BASIS[7][y])));
+        store8(px + 8 * y, _mm256_srai_epi32(_mm256_add_epi32(e, o), 12));
+        store8(px + 8 * (7 - y), _mm256_srai_epi32(_mm256_sub_epi32(e, o), 12));
+    }
+#else
+    int32_t t[64];
+    for (int v = 0; v < 8; ++v) for (int x = 0; x < 8; ++x) {
+        int32_t s = 1024;
+        for (int u = 0; u < 8; ++u) s += f[v * 8 + u] * BASIS[u][x];
+        t[v * 8 + x] = sat16(s >> 11);
+    }
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) {
+        uint32_t s = 2048;
+        for (int v = 0; v < 8; ++v) s += uint32_t(t[v * 8 + x] * BASIS[v][y]);
+        px[y * 8 + x] = sat16(int32_t(s) >> 12);
+    }
+#endif
+}
+
+#if defined(__AVX2__)
+// The weighted sum of each row
+inline __m256i row_sums(const int16_t* f, __m256i w) {
+    const auto two = [&](int i) { return _mm256_madd_epi16(_mm256_set_m128i(load8(f + 8 * i + 32), load8(f + 8 * i)), w); }; // rows i and i + 4
+    return _mm256_hadd_epi32(_mm256_hadd_epi32(two(0), two(1)), _mm256_hadd_epi32(two(2), two(3)));
+}
+#endif
+
+// The value of each column at the lower block edge (ROWS: of each row at the right edge), scaled by 1024: 724 * row 0 - 1024 * row 1 + 1024 * row 2 - ...
+template <bool ROWS>
+inline void edge_value(const int16_t* f, int32_t* o) {
+#if defined(__AVX2__)
+    if constexpr (ROWS) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(o), row_sums(f, _mm256_setr_epi16(724, -1024, 1024, -1024, 1024, -1024, 1024, -1024, 724, -1024, 1024, -1024, 1024, -1024, 1024, -1024)));
+        return;
+    }
+    __m256i s = _mm256_madd_epi16(pairs(load8(f + 56), _mm_setzero_si128()), weights(-1, 1));
+    for (int j = 1; j < 7; j += 2) s = _mm256_add_epi32(s, _mm256_madd_epi16(pairs(load8(f + 8 * j), load8(f + 8 * j + 8)), weights(-1, 1)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(o), _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepi16_epi32(load8(f)), _mm256_set1_epi32(724)), _mm256_slli_epi32(s, 10)));
+#else
+    for (int i = 0; i < 8; ++i) {
+        o[i] = f[ROWS ? i * 8 : i] * 724;
+        for (int j = 1; j < 8; ++j) o[i] += (j & 1 ? -1024 : 1024) * f[ROWS ? i * 8 + j : j * 8 + i];
+    }
+#endif
+}
+
+// What row 0 must be to continue the edge of the block above, and the same in quarter steps. Returns how many are at least one half.
+template <bool ROWS>
+inline int predict_edge(const int32_t* edge, const int16_t* f, const int16_t* half, const uint16_t* per_step, int32_t* pred, uint16_t* size, uint16_t* quarters) {
+#if defined(__AVX2__)
+    __m256i s;
+    if constexpr (ROWS) s = row_sums(f, _mm256_setr_epi16(0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1));
+    else s = _mm256_madd_epi16(pairs(load8(f + 56), _mm_setzero_si128()), weights(1, 1));
+    if constexpr (!ROWS) for (int j = 1; j < 7; j += 2) s = _mm256_add_epi32(s, _mm256_madd_epi16(pairs(load8(f + 8 * j), load8(f + 8 * j + 8)), weights(1, 1)));
+    s = _mm256_sub_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(edge)), _mm256_slli_epi32(s, 10));
+    const __m256i p = _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_srai_epi32(s, 6), _mm256_set1_epi32(181)), 11);
+    const __m256i m = _mm256_min_epi32(_mm256_abs_epi32(p), _mm256_set1_epi32(16383));
+    const __m128i a = _mm_packs_epi32(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(pred), p);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(size), a);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(quarters), _mm_mulhi_epu16(_mm_slli_epi16(a, 2), _mm_loadu_si128(reinterpret_cast<const __m128i*>(per_step))));
+    return std::popcount(unsigned(_mm_movemask_epi8(_mm_cmpgt_epi16(a, load8(half))))) >> 1;
+#else
+    int n = 0;
+    for (int i = 0; i < 8; ++i) {
+        int32_t s = 0;
+        for (int j = 1; j < 8; ++j) s += f[ROWS ? i * 8 + j : j * 8 + i];
+        s = edge[i] - s * 1024;
+        pred[i] = ((s >> 6) * 181) >> 11; // s / 724
+        size[i] = uint16_t(std::min(std::abs(pred[i]), 16383));
+        quarters[i] = uint16_t(size[i] * 4U * per_step[i] >> 16);
+        n += size[i] > half[i];
+    }
+    return n;
+#endif
+}
+
+// Two pixel lines next to a block edge, the nearer one first: where they lead to, minus the lines p, p2 on the other side.
+inline void continue_lines(const int16_t* a, const int16_t* a2, const int16_t* p, const int16_t* p2, int16_t* e) {
+    for (int i = 0; i < 8; ++i) {
+        const int slope = int16_t(int16_t(a[i] - a2[i]) - int16_t(p2[i] - p[i])) >> 1;
+        e[i] = int16_t(int16_t(a[i] - p[i]) + slope);
+    }
+}
+
+// Mean of 16 values with the far ones pulled in twice. spread: three times their mean distance from the first mean.
+inline int robust_mean(const int16_t* e, int& spread, int& difference) {
+    int a = 0, b = 0;
+    for (int i = 0; i < 8; ++i) a += e[i];
+    for (int i = 8; i < 16; ++i) b += e[i];
+    difference = std::abs(a - b) >> 3;
+    int mean = (a + b) >> 4;
+    for (int pass = 0; pass < 2; ++pass) {
+        int d = 0, s = 0;
+        for (int i = 0; i < 16; ++i) d += std::abs(e[i] - mean);
+        d >>= 4;
+        if (!pass) spread = d * 3;
+        for (int i = 0; i < 16; ++i) s += std::clamp<int>(e[i], mean - d, mean + d);
+        mean = s >> 4;
+    }
+    return mean;
+}
+
+// Bit k: coefficient k is not zero.
+inline uint64_t nonzero_mask(const int16_t* z) {
+    uint64_t m = 0;
+#if defined(__AVX2__)
+    for (int i = 0; i < 64; i += 32) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(z + i)), b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(z + i + 16));
+        const __m256i zero = _mm256_cmpeq_epi8(_mm256_permute4x64_epi64(_mm256_packs_epi16(a, b), 0xD8), _mm256_setzero_si256());
+        m |= uint64_t(~uint32_t(_mm256_movemask_epi8(zero))) << i;
+    }
+#else
+    for (int k = 0; k < 64; ++k) m |= uint64_t(z[k] != 0) << k;
+#endif
+    return m;
+}
+// The zigzag places of the first row and the first column without DC
+constexpr uint64_t line_mask(bool column) {
+    uint64_t m = 0;
+    for (int k = 1; k < 64; ++k) if (column ? !(ZIGZAG[k] & 7) : ZIGZAG[k] < 8) m |= 1ULL << k;
+    return m;
+}
+constexpr uint64_t ROW = line_mask(false), COLUMN = line_mask(true);
+
+// ---------------------------------------------------------------- blocks
 struct Plane {
     int bw = 0, bh = 0;        // blocks
     int hs = 1, vs = 1;
-    int16_t* coef = nullptr;   // zigzag order
+    int16_t* coef = nullptr;   // zigzag order; begins with block row first_row
+    int first_row = 0;
     uint16_t quant[64]{};      // zigzag order, as in the file
 };
 
+struct Counts { uint8_t inner = 0, row = 0, column = 0; }; // coefficients that are not zero: the 7x7 inner ones, first row, first column
+
 // What later blocks need to know about a finished block.
-struct Info {
-    int16_t bottom[8], bottom2[8], right[8], right2[8]; // two pixel lines at the edges, 1/8 levels
-    int32_t edge_down[8];   // sum over v of (-1)^v F[u][v]: the value at the lower edge, per u
-    int32_t edge_right[8];
-    uint8_t n77 = 0, nrow = 0, ncol = 0;
+struct Edges {
+    int32_t down[8], right[8];                          // see edge_value()
+    int16_t bottom[8], bottom2[8], side[8], side2[8];   // the two pixel lines at each edge, 1/8 levels
+    Counts n;
 };
 
 template <class Coder>
-struct BlockCoder {
+class BlockCoder {
     static constexpr bool ENC = Coder::ENC;
-    Coder& rc;
-    std::unique_ptr<Model<Coder>> m;
-    struct Counts { uint8_t n77 = 0, nrow = 0, ncol = 0; };
+    static constexpr int16_t ZERO[64]{};
+    Coder& shared;
+    std::vector<Row>& rows;
+    std::vector<BitCounter> bits = std::vector<BitCounter>(BITS);
+    Row *inner_place, *inner_count, *inner_block, *low_bits, *count_high[4], *count_low[2], *edge[4], *edge_count[3], *dc[4];
+    static constexpr int BITS = 64 * 40 + 4 * 4608 + 3 * 2048;
     std::vector<Counts> counts[2]; // of Y and Cb, for the colour planes coded later
-    explicit BlockCoder(Coder& c) : rc(c), m(std::make_unique<Model<Coder>>(c)) {}
+    std::vector<int> dc_cb;        // DC errors of Cb, for Cr
 
-    // Codes block rows [y0[c], y1[c]) of every plane. Nothing outside these rows is read.
-    void run(Plane* pl, int np, const int* y0, const int* y1) {
-        for (int c = 0; c < np; ++c) plane(pl, c, y0, y1[c]);
+    // The low bits of sizes from 8 up. The top four are learnt per place: pictures saved twice use only some values.
+    CODEC_JPEG_INLINE int with_low_bits(Coder& rc, int s, int v, int place) {
+        const int n = LOW_BITS[s], x = ENC ? v - FIRST[s] : 0;
+        if (s == 15) {
+            const uint32_t high = rc.raw(uint32_t(x) >> 8, 8);
+            return FIRST[s] + int(high << 8 | rc.raw(uint32_t(x) & 255, 8));
+        }
+        const int plain = std::max(n - 4, 0);
+        Row* const t[1] = {low_bits + place * 8 + s - 8};
+        int h = code_symbol(rc, t, x >> plain);
+        if (plain) h = h << plain | int(rc.raw(uint32_t(x & ((1 << plain) - 1)), plain));
+        return FIRST[s] + h;
     }
 
-    void plane(Plane* pl, int c, const int* y0s, int y1) {
-        Model<Coder>& M = *m;
-        Plane& P = pl[c];
-        const int cc = c ? 1 : 0, bw = P.bw, y0 = y0s[c];
-        std::vector<Info> above(size_t(bw) + 2), cur(size_t(bw) + 2);
-        if (c < 2) counts[c].assign(size_t(bw) * size_t(y1 - y0), Counts{});
-        int32_t dq[64], f[64], af[64], rec[64]; // step, value, magnitude, and 65536 / step
-        static const int16_t ZERO[64]{};
-        int inv[64];
-        for (int k = 0; k < 64; ++k) { inv[ZIGZAG[k]] = k; dq[ZIGZAG[k]] = std::max<int>(1, P.quant[k]); rec[ZIGZAG[k]] = 65536 / dq[ZIGZAG[k]]; }
-        // |value| in units of a step, never above 8191
-        const auto rel = [&](int v, int r) { return int((int64_t(v) * rec[r]) >> 16); };
-        const Plane* Y = c ? &pl[0] : nullptr;
-        const Plane* B = c == 2 && pl[1].bw == bw && pl[1].bh == P.bh ? &pl[1] : nullptr;
-
-        for (int by = y0; by < y1; ++by) {
-            for (int bx = 0; bx < bw; ++bx) {
-                int16_t* z = P.coef + (size_t(by) * bw + bx) * 64;
-                const bool hl = bx > 0, ht = by > y0;
-                const int16_t* zl = hl ? z - 64 : ZERO;
-                const int16_t* zt = ht ? z - size_t(bw) * 64 : ZERO;
-                const int16_t* zc = hl && ht ? z - size_t(bw) * 64 - 64 : ZERO;
-                const int16_t* zr = ht && bx + 1 < bw ? z - size_t(bw) * 64 + 64 : ZERO;
-                const Info& it = above[size_t(bx) + 1];
-                const Info& il = cur[size_t(bx)];
-                const Info& ic = above[size_t(bx)];
-                Info& me = cur[size_t(bx) + 1];
-                const int16_t* zb = B ? B->coef + (size_t(by) * bw + bx) * 64 : ZERO;
-                const int16_t* zy = ZERO;
-                Counts cy, cb;
-                if (B) cb = counts[1][size_t(by - y0) * bw + bx];
-                if (Y) {
-                    const int yx = std::min(bx * Y->hs / P.hs, Y->bw - 1), yy = std::min(by * Y->vs / P.vs, Y->bh - 1);
-                    zy = Y->coef + (size_t(yy) * Y->bw + yx) * 64;
-                    cy = counts[0][size_t(yy - y0s[0]) * Y->bw + yx];
-                }
-                const int have = (hl ? 1 : 0) + (ht ? 2 : 0);
-                std::memset(f, 0, sizeof f);
-                std::memset(af, 0, sizeof af);
-                int16_t nbr[64]; // weighted magnitude of the same coefficient in the neighbours, 4 = one step
-                {
-                    const int wl = hl && ht ? 13 : hl ? 32 : 0, wt = hl && ht ? 13 : hl ? 0 : 32, wc = hl && ht ? 6 : 0;
-                    for (int k = 0; k < 64; ++k) nbr[k] = int16_t(std::min((wl * std::abs(int(zl[k])) + wt * std::abs(int(zt[k])) + wc * std::abs(int(zc[k]))) >> 3, 4095));
-                }
-
-                // ---- how many of the 7x7 coefficients are not zero
-                int n77 = 0, nrow = 0, ncol = 0, bn77 = cb.n77;
-                if constexpr (ENC) for (int k = 1; k < 64; ++k) if (z[k]) { const int r = ZIGZAG[k]; if (r < 8) ++nrow; else if (!(r & 7)) ++ncol; else ++n77; }
-                const int nl = hl ? il.n77 : it.n77, nt = ht ? it.n77 : il.n77;
-                const int navg = (nl + nt + 1) >> 1;
-                {
-                    const int s = cc * 0x100000;
-                    M.ctx(0, s + nl * 64 + nt); M.ctx(1, s + qlog(nl) * 32 + qlog(ic.n77) * 1024 + qlog(nt));
-                    M.ctx(2, s + (c == 2 ? 0x80000 : 0) + bn77 * 16 + qlog(navg)); M.ctx(3, s + il.nrow * 8 + il.ncol + it.nrow * 64 + it.ncol * 512);
-
-                    M.ctx(4, s + (nl + nt + ic.n77 + above[size_t(bx) + 2].n77)); M.ctx(5, s + nt); M.ctx(6, s + nl);
-                    M.sel_a = 0 + cc; M.sel_b = 0; M.sel_apm = 0;
-                    int node = 1;
-                    for (int i = 5; i >= 0; --i) node = node * 2 + M.bit(node, (n77 >> i) & 1);
-                    n77 = node - 64;
-                    if (n77 > 49) throw std::runtime_error("LLJ2: bad count");
-                }
-
-                // ---- the 7x7 coefficients, low frequencies first
-                int left = n77;
-                int seen = 0; // sum of magnitudes so far
-                for (int k = 4; k < 64 && left > 0; ++k) {
-                    const int r = ZIGZAG[k], u = r & 7, v = r >> 3;
-                    if (!u || !v) continue;
-                    const int L = zl[k], Tt = zt[k], Cc = zc[k], R = zr[k];
-                    const int aL = std::abs(L), aT = std::abs(Tt), aC = std::abs(Cc), aR = std::abs(R);
-                                        const int q1 = QLOG[size_t(nbr[k])];
-                    // finished neighbours inside this block, in real units relative to this coefficient's step
-                    const int i1 = af[r - 1] + af[r - 8], i2 = af[r - 9] + af[(u > 2) ? r - 2 : 0] + af[(v > 2) ? r - 16 : 0];
-                    const int q2 = qlog(rel((2 * i1 + i2) * 2, r));
-                    const int aB = std::abs(zb[k]), aY = std::abs(zy[k]);
-                    const int pos = cc * 64 + k, lf = std::min(left, 15), rem = 64 - k;
-                    const int dens = std::min(15, left * 16 / rem);
-
-                    M.ctx(0, pos * 64 + lf);
-
-                    M.ctx(1, (dens * 32 + std::min(q1, 31)) * 32 + std::min(q2, 31) + cc * 0x100000);
-
-                    M.ctx(2, (pos * 16 + (c ? std::min(c == 2 ? aB : aY, 15) : std::min(aR, 15))) * 32 + std::min(q1, 31) + (c == 2 ? 0x800000 : 0));
-                    M.ctx(3, (left * 64 + k) * 2 + cc);
-
-                    M.ctx(4, (pos * 32 + qlog(seen)) * 16 + dens);
-                    M.ctx(5, ((qlog(aL + aT + aC + aR) * 32 + std::min(q2, 31)) * 64 + left) * 2 + cc);
-                    M.ctx(6, (pos * 16 + std::min(qlog(rel(af[r - 1] * 2, r)), 15)) * 16 + std::min(qlog(rel(af[r - 8] * 2, r)), 15));
-
-                    M.sel_a = 2 + cc * 16 + std::min(q1, 15); M.sel_b = 1 + std::min(dens, 15); M.sel_apm = 1 + std::min(q1 >> 1, 7);
-                    int a = M.magnitude(ENC ? std::abs(int(z[k])) : 0, 14, c * 64 + k);
-                    if (a) {
-                        const auto sg = [](int x) { return x > 0 ? 1 : x < 0 ? 2 : 0; };
-                        M.ctx(0, pos * 9 + sg(L) * 3 + sg(Tt)); M.ctx(1, pos * 9 + sg(zb[k]) * 3 + sg(zy[k]));
-                        M.ctx(2, pos * 9 + sg(f[r - 1]) * 3 + sg(f[r - 8])); M.ctx(3, pos * 27 + sg(L) * 9 + sg(Tt) * 3 + sg(Cc));
-                        M.ctx(4, pos * 27 + sg(f[r - 9]) * 9 + sg(f[r - 1]) * 3 + sg(f[r - 8]));
-
-                        M.ctx(5, pos * 9 + sg(u > 2 ? f[r - 2] : 0) * 3 + sg(v > 2 ? f[r - 16] : 0)); M.ctx(6, (sg(zy[k]) * 16 + std::min(aY, 15)) * 64 + k);
-                        M.sel_a = 40 + c; M.sel_b = 18 + c; M.sel_apm = 10;
-                        if (M.bit(M.SIGN, ENC ? z[k] < 0 : 0)) a = -a;
-                        --left;
-                    }
-                    if constexpr (!ENC) z[k] = int16_t(a);
-                    seen += std::abs(a);
-                    f[r] = std::clamp(a * dq[r], -16383, 16383);
-                    af[r] = std::abs(f[r]);
-                }
-                if (left) throw std::runtime_error("LLJ2: bad count");
-
-                // ---- first row (u = 1..7) and first column, predicted from the pixels at the edges
-                for (int dir = 0; dir < 2; ++dir) {
-                    const int st = dir ? 8 : 1;                    // step along this edge
-                    const int ot = dir ? 1 : 8;                    // step across it
-                    const Info& nbI = dir ? il : it;               // the block across the edge
-                    const bool hv = dir ? hl : ht;
-                    int cnt = dir ? ncol : nrow;
-                    const int cl = dir ? il.ncol : il.nrow, ct = dir ? it.ncol : it.nrow;
-                    int pred[8]{};
-                    for (int i = 1; i < 8; ++i) {
-                                                int s = 0;
-                        if (hv) s = dir ? nbI.edge_right[i] : nbI.edge_down[i]; // scaled by 1024, DC weight 724
-                        else break;
-                        for (int j = 1; j < 8; ++j) s -= f[i * st + j * ot] * 1024;
-                        pred[i] = int((int64_t(s) * 92692) >> 26);
-                    }
-                    {
-                        int pc = 0; for (int i = 1; i < 8; ++i) pc += std::abs(pred[i]) * 2 > dq[i * st]; // expected count
-                        const int s = (cc * 2 + dir) * 0x100000;
-                        const int bcnt = dir ? cb.ncol : cb.nrow, ycnt = dir ? cy.ncol : cy.nrow;
-                        M.ctx(0, s + n77); M.ctx(1, s + cl * 8 + ct); M.ctx(2, s + pc * 64 + cl * 8 + ct);
-                        M.ctx(3, s + (bcnt * 8 + ycnt) * 16 + pc + (c == 2 ? 0x80000 : 0));
-                        M.ctx(4, s + pc); M.ctx(5, s + ((dir ? nrow : 8) * 8 + pc) * 16 + qlog(n77)); M.ctx(6, s + qlog(seen) * 16 + pc);
-                        M.sel_a = 44 + dir; M.sel_b = 21; M.sel_apm = 11;
-                        int node = 1;
-                        for (int i = 2; i >= 0; --i) node = node * 2 + M.bit(node, (cnt >> i) & 1);
-                        cnt = node - 8;
-                        (dir ? ncol : nrow) = cnt;
-                    }
-                    int lf = cnt, sum = 0;
-                    for (int i = 1; i < 8 && lf > 0; ++i) {
-                        const int r = i * st, k = inv[r], d = dq[r];
-                        const int L = zl[k], Tt = zt[k];
-                                                const int q1 = QLOG[size_t(nbr[k])];
-                        const int pr = std::clamp(pred[i], -16383, 16383), ap = std::abs(pr), qp = qlog(rel(ap * 4, r));
-                        const int in1 = af[r + ot] + af[i > 1 ? r - st : 0], q2 = qlog(rel(in1 * 2, r));
-                        const int aB = std::abs(zb[k]), aY = std::abs(zy[k]);
-                        const int pos = (cc * 2 + dir) * 8 + i;
-                        const int dens = lf * 8 + (7 - i);
-                        M.ctx(0, pos * 32 + qp); M.ctx(1, pos * 32 + q1);
-                        M.ctx(2, pos * 64 + dens); M.ctx(3, (pos * 32 + q2) * 32 + qp);
-
-                        M.ctx(4, (pos * 64 + n77) * 16 + std::min(qp, 15)); M.ctx(5, (pos * 32 + q2) * 32 + q1); M.ctx(6, ((pos * 64 + dens) * 16 + std::min(q1, 15)) * 8 + std::min(qlog(sum) >> 1, 7));
-
-                        M.sel_a = 46 + std::min(qp >> 1, 7) + (cc * 8); M.sel_b = 22 + std::min(i, 7) - 1; M.sel_apm = 12 + std::min(qp >> 2, 3);
-                        int a = M.magnitude(ENC ? std::abs(int(z[k])) : 0, 14, c * 64 + k);
-                        if (a) {
-                            const auto sg = [](int x) { return x > 0 ? 1 : x < 0 ? 2 : 0; };
-                            const int sp = sg(pr), ma = std::min(a, 7), far = dir ? Tt : L;
-                            M.ctx(0, ((pos * 3 + sp) * 32 + qp) * 8 + ma); M.ctx(1, pos * 27 + sg(L) * 9 + sg(Tt) * 3 + sp);
-                            M.ctx(2, ((sp * 32 + qp) * 8 + ma) * 2 + cc); M.ctx(3, ((c * 3 + sg(zb[k])) * 16 + std::min(aB, 15)) * 8 + ma);
-                            M.ctx(4, (pos * 3 + sg(far)) * 16 + std::min(std::abs(far), 15));
-                            M.ctx(5, (pos * 9 + sg(zy[k]) * 3 + sp) * 8 + std::min(aY, 7)); M.ctx(6, (pos * 9 + sg(i > 1 ? f[r - st] : 0) * 3 + sp) * 16 + std::min(qp, 15));
-                            M.sel_a = 62; M.sel_b = 30; M.sel_apm = 15;
-                            if (M.bit(M.SIGN, ENC ? z[k] < 0 : 0)) a = -a;
-                            --lf;
-                        }
-                        if constexpr (!ENC) z[k] = int16_t(a);
-                        sum += std::abs(a);
-                        f[r] = std::clamp(a * d, -16383, 16383);
-                        af[r] = std::abs(f[r]);
-                    }
-                    if (lf) throw std::runtime_error("LLJ2: bad count");
-                }
-
-                // ---- DC, predicted from the pixels on both sides of the block edges
-                int32_t px[64]{}; // inverse DCT without DC, scaled by 8
-                {
-                    int32_t t[64]{};
-                    for (int v = 0; v < 8; ++v) {
-                        for (int u = 0; u < 8; ++u) if (const int32_t g = f[v * 8 + u]) for (int x = 0; x < 8; ++x) t[v * 8 + x] += g * BASIS[u][x];
-                    }
-                    for (int i = 0; i < 64; ++i) t[i] = std::clamp((t[i] + 1024) >> 11, -32767, 32767);
-                    for (int y : {0, 1, 6, 7}) for (int v = 0; v < 8; ++v) for (int x = 0; x < 8; ++x) px[y * 8 + x] += t[v * 8 + x] * BASIS[v][y];
-                    for (int y = 2; y < 6; ++y) for (int x : {0, 1, 6, 7}) { int q = 0; for (int v = 0; v < 8; ++v) q += t[v * 8 + x] * BASIS[v][y]; px[y * 8 + x] = q; }
-                    for (int i = 0; i < 64; ++i) px[i] = (px[i] + 2048) >> 12;
-                }
-                int e[16], ne = 0;
-                if (ht) for (int x = 0; x < 8; ++x) e[ne++] = it.bottom[x] + (it.bottom[x] - it.bottom2[x] - px[8 + x] + px[x]) / 2 - px[x];
-                if (hl) for (int y = 0; y < 8; ++y) e[ne++] = il.right[y] + (il.right[y] - il.right2[y] - px[y * 8 + 1] + px[y * 8]) / 2 - px[y * 8];
-                int dcp = 0, spread = 0, dif = 0;
-                const int d0 = dq[0];
-                if (ne) {
-                    int s = 0; for (int i = 0; i < ne; ++i) s += e[i];
-                    if (ne == 16) { int a = 0; for (int i = 0; i < 8; ++i) a += e[i]; dif = std::abs(2 * a - s) / 8; }
-                    for (int i = 1; i < ne; ++i) for (int j = i; j > 0 && e[j] < e[j - 1]; --j) std::swap(e[j], e[j - 1]);
-                    int mid = 0; const int q = ne / 4;
-                    for (int i = q; i < ne - q; ++i) mid += e[i];
-                    dcp = mid / (ne - 2 * q);
-                    spread = e[ne - 1 - q / 2] - e[q / 2];
-                }
-                const int pq = dcp >= 0 ? (dcp + d0 / 2) / d0 : -((-dcp + d0 / 2) / d0); // pixel*8 is the scale of F[0]
-                const int lDC = zl[0], tDC = zt[0], cDC = zc[0];
-                {
-                    const int sp = std::min(qlog(spread / d0), 31), df = std::min(qlog(dif / d0), 31);
-                    const int med = hl && ht ? std::max(std::min(lDC, tDC), std::min(std::max(lDC, tDC), lDC + tDC - cDC)) : hl ? lDC : tDC;
-                    const int dm = std::clamp(med - pq, -200, 200), qd = std::min(qlog(std::abs(dm)), 15) * 2 + (dm < 0);
-                    const int s = cc * 0x1000000 + have * 0x400000;
-                    const int bd = B ? std::clamp(dcb_[size_t(by - y0) * bw + bx], -31, 31) : 0;
-                    M.ctx(0, s + sp); M.ctx(1, s + sp * 32 + df); M.ctx(2, s + qd * 32 + sp); M.ctx(3, s + (bd + 32) * 32 + std::min(sp, 31) + c * 65536);
-                    M.ctx(4, s + std::min(qlog(std::abs(il_dc) + std::abs(at_dc(bx))), 15) * 32 + sp); M.ctx(5, s + df * 32 + qd);
-                    M.ctx(6, s + std::min(std::abs(bd), 31) * 32 + df + c * 65536);
-                    M.sel_a = 63; M.sel_b = 31; M.sel_apm = 9;
-                    int diff = ENC ? z[0] - pq : 0;
-                    int a = M.magnitude(std::abs(diff), 17, c * 64);
-                    if (a) {
-                        M.ctx(0, s + qd); M.ctx(1, s + qd * 16 + std::min(a, 15)); M.ctx(2, s + (bd + 32) + c * 65536); M.ctx(3, s + (std::clamp(il_dc, -3, 3) + 3) * 8 + std::clamp(at_dc(bx), -3, 3) + 3);
-                        M.ctx(4, s + ((bd + 32) * 16 + std::min(a, 15)) + c * 65536); M.ctx(5, s + sp * 64 + qd);
-                        M.ctx(6, s + (std::clamp(dcp - pq * d0, -d0, d0) * 8 / d0 + 8) * 16 + std::min(a, 15));
-                        M.sel_a = 63; M.sel_b = 31; M.sel_apm = 9;
-                        if (M.bit(M.SIGN, ENC ? diff < 0 : 0)) a = -a;
-                    }
-                    if constexpr (!ENC) { diff = a; if (pq + diff < -32768 || pq + diff > 32767) throw std::runtime_error("LLJ2: bad value"); z[0] = int16_t(pq + diff); }
-                    il_dc = diff;
-                    if (dct_.size() < size_t(bw)) dct_.assign(size_t(bw), 0);
-                    dct_[size_t(bx)] = diff;
-                    if (c == 1) { if (bx == 0 && by == y0) dcb_.assign(size_t(bw) * size_t(y1 - y0), 0); dcb_[size_t(by - y0) * bw + bx] = diff; }
-                }
-                f[0] = std::clamp(z[0] * d0, -16383, 16383);
-
-                // ---- remember the edges
-                for (int i = 0; i < 8; ++i) me.edge_down[i] = f[i] * 724;
-                for (int j = 1; j < 8; ++j) for (int i = 0; i < 8; ++i) me.edge_down[i] += (j & 1 ? -1024 : 1024) * f[j * 8 + i];
-                for (int i = 0; i < 8; ++i) {
-                    const int32_t* g = f + i * 8;
-                    me.edge_right[i] = g[0] * 724 + (g[2] + g[4] + g[6] - g[1] - g[3] - g[5] - g[7]) * 1024;
-                }
-                for (int i = 0; i < 8; ++i) {
-                    const auto cl = [](int x) { return int16_t(std::clamp(x, -32768, 32767)); };
-                    me.bottom[i] = cl(px[56 + i] + f[0]); me.bottom2[i] = cl(px[48 + i] + f[0]);
-                    me.right[i] = cl(px[i * 8 + 7] + f[0]); me.right2[i] = cl(px[i * 8 + 6] + f[0]);
-                }
-                me.n77 = uint8_t(n77); me.nrow = uint8_t(nrow); me.ncol = uint8_t(ncol);
-                if (c < 2) counts[c][size_t(by - y0) * bw + bx] = {me.n77, me.nrow, me.ncol};
+public:
+    // memory: only to save new allocations when several bands follow each other
+    BlockCoder(Coder& c, std::vector<Row>& memory) : shared(c), rows(memory) {
+        size_t total = 0;
+        const auto take = [&](size_t n) { total += n; return total - n; };
+        const size_t at[] = {take(2 * 64 * LEVELS), take(2 * 64 * LEVELS), take(3 * 64 * 16), take(3 * 64 * 8),
+                             take(4096), take(4096), take(4096), take(4096), take(2048), take(2048),
+                             take(32 * LEVELS), take(32 * 24 * 24), take(32 * LEVELS), take(32 * 8 * 24),
+                             take(4096), take(4096), take(4096), take(4096), take(4096), take(4096), take(4096)};
+        Row flat;
+        for (int j = 0; j < 15; ++j) flat.v[j] = uint16_t(4096 * (j + 1));
+        flat.v[15] = VISITS;
+        rows.assign(total, flat);
+        Row** const to[] = {&inner_place, &inner_count, &inner_block, &low_bits, &count_high[0], &count_high[1], &count_high[2], &count_high[3], &count_low[0], &count_low[1],
+                            &edge[0], &edge[1], &edge[2], &edge[3], &edge_count[0], &edge_count[1], &edge_count[2], &dc[0], &dc[1], &dc[2], &dc[3]};
+        for (size_t i = 0; i < std::size(at); ++i) *to[i] = rows.data() + at[i];
+        const auto fill = [&](Row* table, size_t n, const auto& prior, int visits, const auto& which) { // which(i): the prior of row i
+            Row first[64];
+            const size_t kinds = std::size(prior);
+            for (size_t k = 0; k < kinds; ++k) {
+                for (int j = 0; j < 15; ++j) first[k].v[j] = uint16_t(prior[k][j] * 256 + 128);
+                first[k].v[15] = uint16_t(VISITS - visits);
             }
-            std::swap(above, cur);
-            cur[0] = Info{};
-            il_dc = 0;
-        }
-        dct_.clear();
-        il_dc = 0;
+            for (size_t i = 0; i < n; ++i) table[i] = first[which(i)];
+        };
+        const auto by_level = [](size_t i) { return i % LEVELS; };
+        fill(inner_place, 2 * 64 * LEVELS, PRIOR[0], 20, by_level);
+        fill(inner_count, 2 * 64 * LEVELS, PRIOR[0], 20, by_level);
+        fill(edge[0], 32 * LEVELS, PRIOR[2], 20, by_level);
+        fill(edge[2], 32 * LEVELS, PRIOR[2], 20, by_level);
+        fill(inner_block, 3 * 64 * 16, PRIOR[1], 3, [](size_t i) { return i % 16; });
+    }
+
+    // Codes block rows [y0[c], y1[c]) of every plane. Nothing outside these rows is read.
+    void run(Plane* planes, int np, const int* y0, const int* y1) {
+        for (int c = 0; c < np; ++c) plane(planes, c, y0, y1[c]);
     }
 
 private:
-    int il_dc = 0;
-    std::vector<int> dct_;       // DC errors of the blocks above
-    std::vector<int> dcb_;       // DC errors of Cb, for Cr
-    int at_dc(int bx) const { return dct_.empty() ? 0 : dct_[size_t(bx)]; }
+    void plane(Plane* planes, int c, const int* starts, int y1) {
+        Plane& P = planes[c];
+        const int cc = c ? 1 : 0, bw = P.bw, y0 = starts[c];
+        const size_t up = size_t(bw) * 64;
+        const Plane* Y = c ? &planes[0] : nullptr;
+        const Plane* B = c == 2 && planes[1].bw == bw && planes[1].bh == P.bh ? &planes[1] : nullptr;
+        const int model = c == 2 && !B ? 1 : c;
+        Coder rc = std::move(shared); // a local copy, so that its state can stay in registers
+        std::vector<Edges> above(size_t(bw) + 2), cur(size_t(bw) + 2);
+        std::vector<int> dc_above(size_t(bw), 0);
+        int dc_left = 0;
+        if (c < 2) counts[c].assign(size_t(bw) * size_t(y1 - y0), Counts{});
+        if (c == 1) dc_cb.assign(size_t(bw) * size_t(y1 - y0), 0);
+
+        int step[64], zigzag_of[64];
+        for (int k = 0; k < 64; ++k) { zigzag_of[ZIGZAG[k]] = k; step[ZIGZAG[k]] = std::max<int>(1, P.quant[k]); }
+        // The 7x7 inner coefficients in zigzag order: their places, the ones their estimate uses, and the weights in steps
+        struct Place { uint8_t k, r, from[5]; uint16_t w[5]; } places[49];
+        for (int k = 4, n = 0; k < 64; ++k) {
+            const int r = ZIGZAG[k], u = r & 7, v = r >> 3;
+            if (!u || !v) continue;
+            Place& p = places[n++];
+            p.k = uint8_t(k);
+            p.r = uint8_t(r);
+            const int from[5] = {r - 1, r - 8, r - 9, u > 2 ? r - 2 : 0, v > 2 ? r - 16 : 0};
+            for (int i = 0; i < 5; ++i) {
+                p.from[i] = uint8_t(from[i]);
+                p.w[i] = uint16_t(from[i] ? std::min(16383, (INNER[model][r][i] * step[from[i]] * 4 + step[r] / 2) / step[r]) : 0);
+            }
+        }
+        // First row and column: weight of the coefficient next to it and of the prediction from the pixels
+        int next_w[2][8], pred_w[2][8];
+        int16_t half[2][8];
+        uint16_t per_step[2][8];
+        for (int d = 0; d < 2; ++d) for (int i = 0; i < 8; ++i) {
+            const int r = d ? i * 8 : i, next = r + (d ? 1 : 8);
+            next_w[d][i] = std::min(16383, (INNER[model][r][0] * step[next] * 4 + step[r] / 2) / step[r]);
+            pred_w[d][i] = INNER[model][r][1] * 256 / step[r];
+            half[d][i] = int16_t(i ? std::min(step[r] >> 1, 32767) : 32767);
+            per_step[d][i] = uint16_t(std::min(65535, 65536 / step[r]));
+        }
+        int16_t outer_w[8][64], base[64]; // zigzag order
+        for (int k = 0; k < 64; ++k) {
+            const uint8_t* w = OUTER[model][ZIGZAG[k]];
+            base[k] = int16_t(w[0] >> 2);
+            for (int i = 0; i < 8; ++i) outer_w[i][k] = w[i + 1];
+        }
+
+        for (int by = y0; by < y1; ++by) {
+            cur[0] = Edges{};
+            dc_left = 0;
+            for (int bx = 0; bx < bw; ++bx) {
+                rc.room(1024);
+                const size_t at = size_t(by - P.first_row) * bw + bx, in_band = size_t(by - y0) * bw + bx;
+                int16_t* const z = P.coef + at * 64;
+                if constexpr (!ENC) std::memset(z, 0, 64 * sizeof(int16_t));
+                const bool hl = bx > 0, ht = by > y0;
+                const int16_t* const zl = hl ? z - 64 : ZERO;
+                const int16_t* const zt = ht ? z - up : ZERO;
+                const Edges &it = above[size_t(bx) + 1], &il = cur[size_t(bx)], &ic = above[size_t(bx)];
+                Edges& me = cur[size_t(bx) + 1];
+                const int16_t *zb = B ? B->coef + at * 64 : ZERO, *zy = ZERO;
+                Counts ny, nb;
+                if (B) nb = counts[1][in_band];
+                if (Y) {
+                    const int yx = std::min(bx * Y->hs / P.hs, Y->bw - 1), yy = std::min(by * Y->vs / P.vs, Y->bh - 1);
+                    zy = Y->coef + (size_t(yy - Y->first_row) * Y->bw + yx) * 64;
+                    ny = counts[0][size_t(yy - starts[0]) * Y->bw + yx];
+                }
+
+                // ---- expected size of every coefficient from the blocks around it, 64 = 1.0. A missing block is replaced by its neighbour.
+                alignas(32) int16_t outer[64];
+                {
+                    const int16_t *l = hl ? zl : zt, *t = ht ? zt : zl;
+                    (c ? outer_estimate<8> : outer_estimate<6>)({l, t, hl && ht ? z - up - 64 : l, ht && bx + 1 < bw ? z - up + 64 : t, bx > 1 ? z - 128 : l, by > y0 + 1 ? z - 2 * up : t, zy, zb}, outer_w, outer);
+                }
+                alignas(32) int16_t f[64]{}, size[64]{}, px[64], pt[64]; // value, transposed, rough size; pixels without DC, transposed
+
+                // ---- how many of the 7x7 inner coefficients are not zero
+                Counts n;
+                if constexpr (ENC) {
+                    const uint64_t nz = nonzero_mask(z);
+                    n.row = uint8_t(std::popcount(nz & ROW)); n.column = uint8_t(std::popcount(nz & COLUMN)); n.inner = uint8_t(std::popcount(nz & ~(ROW | COLUMN | 1)));
+                }
+                {
+                    const int nl = hl ? il.n.inner : it.n.inner, nt = ht ? it.n.inner : il.n.inner, mean = (nl + nt + 1) >> 1, s = cc * 2048;
+                    Row* const th[4] = {count_high[0] + s + mean, count_high[1] + s + log_step(nl, 15) * 16 + log_step(nt, 15),
+                                        count_high[2] + s + (c == 2 ? 1024 : 0) + nb.inner * 16 + log_step(mean, 15), count_high[3] + s + nl + nt + ic.n.inner + above[size_t(bx) + 2].n.inner};
+                    const int high = code_symbol(rc, th, n.inner >> 2), h = (high * 2 + cc) * 64;
+                    Row* const tl[2] = {count_low[0] + h + mean, count_low[1] + h + nb.inner};
+                    const int v = high * 4 + code_symbol(rc, tl, n.inner & 3);
+                    if (v > 49) throw std::runtime_error("LLJ3: bad count");
+                    n.inner = uint8_t(v);
+                }
+
+                // ---- their sizes, low frequencies first; then the low bits of large ones; then the signs
+                uint8_t list[52], symbols[52], large[52];
+                int value[52], found = 0, nlarge = 0;
+                const int many = log_step(n.inner, 15);
+                for (int j = 0, left = n.inner; left > 0; ++j) {
+                    if (j == 49) throw std::runtime_error("LLJ3: bad count");
+                    const Place& p = places[j];
+                    const int o = outer[p.k], i = (p.w[0] * size[p.from[0]] + p.w[1] * size[p.from[1]] + p.w[2] * size[p.from[2]] + p.w[3] * size[p.from[3]] + p.w[4] * size[p.from[4]]) >> 4;
+                    const int q = level(base[p.k] + o + i);
+                    Row* const t[3] = {inner_block + (c * 64 + p.k) * 16 + many, inner_count + (cc * 64 + n.inner) * LEVELS + q, inner_place + (cc * 64 + p.k) * LEVELS + q};
+                    const int s = code_symbol(rc, t, ENC ? symbol(std::abs(int(z[p.k]))) : 0);
+                    size[p.r] = TYPICAL[s];
+                    list[found] = uint8_t(j);
+                    value[found] = symbols[found] = uint8_t(s);
+                    large[nlarge] = uint8_t(found);
+                    found += s != 0;
+                    left -= s != 0;
+                    nlarge += s >= 8;
+                }
+                for (int i = 0; i < nlarge; ++i) {
+                    const int e = large[i], k = places[list[e]].k;
+                    value[e] = with_low_bits(rc, symbols[e], ENC ? std::abs(int(z[k])) : 0, c * 64 + k);
+                }
+                {
+                    int i = 0;
+                    if (c) for (; i < found; ++i) { // colour signs often follow the planes coded before; the rest is random
+                        const auto signed_level = [](int v) { return v ? (v > 0) * 4 + std::min(std::abs(v), 4) : 0; };
+                        const int k = places[list[i]].k;
+                        if (k > 44) break;
+                        const int s = B ? signed_level(zb[k]) * 3 + sign(zy[k]) : 27 + signed_level(zy[k]);
+                        const int b = bits[size_t(k * 40 + s)].code(rc, ENC ? z[k] < 0 : 0);
+                        value[i] = b ? -value[i] : value[i];
+                    }
+                    do { // signs without a pattern; more than 24 are rare
+                        const int m = std::min(found - i, 24);
+                        uint32_t s = 0;
+                        if constexpr (ENC) for (int j = 0; j < m; ++j) s |= uint32_t(z[places[list[i + j]].k] < 0) << j;
+                        s = rc.raw(s, m);
+                        for (const int stop = i + m; i < stop; ++i, s >>= 1) { const int b = int(s & 1); value[i] = (value[i] ^ -b) + b; }
+                    } while (i < found);
+                }
+                for (int i = 0; i < found; ++i) {
+                    const Place& p = places[list[i]];
+                    if constexpr (!ENC) z[p.k] = int16_t(value[i]);
+                    f[p.r] = int16_t(std::clamp(value[i] * step[p.r], -16383, 16383));
+                }
+
+                // ---- first row (u = 1..7) and first column, predicted from the pixels at the edges
+                for (int dir = 0; dir < 2; ++dir) {
+                    const int st = dir ? 8 : 1, d = cc * 2 + dir;
+                    int32_t pred[8]{};
+                    uint16_t pred_size[8]{}, quarters[8]{};
+                    int expected = 0;
+                    if (dir ? hl : ht) expected = dir ? predict_edge<true>(il.right, f, half[1], per_step[1], pred, pred_size, quarters) : predict_edge<false>(it.down, f, half[0], per_step[0], pred, pred_size, quarters);
+                    uint8_t& count = dir ? n.column : n.row;
+                    {
+                        const int l = dir ? il.n.column : il.n.row, t = dir ? it.n.column : it.n.row, other = c == 2 ? (dir ? nb.column : nb.row) : (dir ? ny.column : ny.row), s = d * 1024;
+                        Row* const te[3] = {edge_count[0] + s + (l * 8 + t) * 8 + expected, edge_count[1] + s + (c == 2 ? 512 : 0) + other * 8 + expected,
+                                            edge_count[2] + s + many * 8 + expected + (dir ? 128 * (n.row > 3 ? 2 : 1) : 0)};
+                        count = uint8_t(code_symbol(rc, te, count));
+                        if (count > 7) throw std::runtime_error("LLJ3: bad count");
+                    }
+                    uint8_t steps[8];
+                    found = nlarge = 0;
+                    for (int i = 1, left = count; left > 0; ++i) {
+                        if (i == 8) throw std::runtime_error("LLJ3: bad count");
+                        const int r = i * st, k = zigzag_of[r], place = d * 8 + i;
+                        const int near = base[k] + outer[k] + ((next_w[dir][i] * size[r + (dir ? 1 : 8)]) >> 4), q = level(near + ((pred_size[i] * pred_w[dir][i]) >> 10));
+                        steps[i] = uint8_t(log_step(quarters[i], 31));
+                        const int qp = std::min<int>(steps[i], 23);
+                        Row* const t[4] = {edge[0] + place * LEVELS + q, edge[1] + (place * 24 + level(near) * 2 / 3) * 24 + qp, edge[2] + (d * 8 + count) * LEVELS + q, edge[3] + (place * 8 + count) * 24 + qp};
+                        const int s = code_symbol(rc, t, ENC ? symbol(std::abs(int(z[k]))) : 0);
+                        list[found] = uint8_t(i);
+                        value[found] = symbols[found] = uint8_t(s);
+                        large[nlarge] = uint8_t(found);
+                        found += s != 0;
+                        left -= s != 0;
+                        nlarge += s >= 8;
+                    }
+                    for (int i = 0; i < nlarge; ++i) {
+                        const int e = large[i], k = zigzag_of[list[e] * st];
+                        value[e] = with_low_bits(rc, symbols[e], ENC ? std::abs(int(z[k])) : 0, c * 64 + k);
+                    }
+                    for (int j = 0; j < found; ++j) {
+                        const int i = list[j], r = i * st, k = zigzag_of[r], hint = B ? 1 + sign(zb[k]) : c ? sign(zy[k]) : 0;
+                        const int s = (((cc * 3 + sign(pred[i])) * 32 + steps[i]) * 8 + std::min(value[j], 7)) * 3 + sign(dir ? zt[k] : zl[k]);
+                        const int b = bits[size_t(64 * 40 + hint * 4608 + s)].code(rc, ENC ? z[k] < 0 : 0), v = b ? -value[j] : value[j];
+                        if constexpr (!ENC) z[k] = int16_t(v);
+                        f[r] = int16_t(std::clamp(v * step[r], -16383, 16383));
+                    }
+                }
+
+                // ---- DC, predicted from the pixels on both sides of the block edges
+                inverse_dct(f, px);
+                transpose(px, pt);
+                {
+                    const int d0 = step[0], have = (hl ? 1 : 0) + (ht ? 2 : 0), s = cc * 2048;
+                    int mean = 0, spread = 0, difference = 0;
+                    if (have) {
+                        int16_t e[16];
+                        if (ht) continue_lines(it.bottom, it.bottom2, px, px + 8, e);
+                        if (hl) continue_lines(il.side, il.side2, pt, pt + 8, e + 8);
+                        if (!ht) std::copy(e + 8, e + 16, e);
+                        if (!hl) std::copy(e, e + 8, e + 8);
+                        mean = robust_mean(e, spread, difference);
+                    }
+                    const int pred = mean >= 0 ? (mean + d0 / 2) / d0 : -((-mean + d0 / 2) / d0); // pixels * 8 have the scale of the DC
+                    const int l = zl[0], t = zt[0], med = hl && ht ? std::max(std::min(l, t), std::min(std::max(l, t), l + t - z[-int64_t(up) - 64])) : hl ? l : t;
+                    const int off = med - pred, qo = log_step(std::abs(off), 15), qs = log_step(spread / d0, 23), qd = log_step(difference / d0, 15);
+                    const int cb = B ? std::clamp(dc_cb[in_band], -31, 31) : 0;
+                    Row* const td[4] = {dc[0] + s + (qs * 16 + qd) * 4 + have, dc[1] + s + qo * 32 + qs, dc[2] + s + log_step(std::abs(dc_left) + std::abs(dc_above[size_t(bx)]), 15) * 32 + qs,
+                                        dc[3] + s + (c == 2 ? 1024 : 0) + log_step(std::abs(cb), 15) * 32 + qs};
+                    int diff = ENC ? z[0] - pred : 0;
+                    const int size0 = std::abs(diff);
+                    if (ENC && size0 > 65535) throw std::runtime_error("LLJ3: value out of range");
+                    int v = code_symbol(rc, td, ENC ? symbol(size0) : 0);
+                    if (v) {
+                        if (v >= 8) v = with_low_bits(rc, v, size0, c * 64);
+                        if (bits[size_t(64 * 40 + 4 * 4608 + c * 2048 + (cb + 32) * 32 + (off < 0 ? 16 : 0) + qo)].code(rc, ENC ? diff < 0 : 0)) v = -v;
+                    }
+                    if constexpr (!ENC) {
+                        diff = v;
+                        if (pred + diff < -32768 || pred + diff > 32767) throw std::runtime_error("LLJ3: bad value");
+                        z[0] = int16_t(pred + diff);
+                    }
+                    dc_left = dc_above[size_t(bx)] = diff;
+                    if (c == 1) dc_cb[in_band] = diff;
+                    f[0] = int16_t(std::clamp(z[0] * d0, -16383, 16383));
+                }
+
+                // ---- remember the edges
+                edge_value<false>(f, me.down);
+                edge_value<true>(f, me.right);
+                for (int i = 0; i < 8; ++i) {
+                    me.bottom[i] = sat16(px[56 + i] + f[0]); me.bottom2[i] = sat16(px[48 + i] + f[0]);
+                    me.side[i] = sat16(pt[56 + i] + f[0]); me.side2[i] = sat16(pt[48 + i] + f[0]);
+                }
+                me.n = n;
+                if (c < 2) counts[c][in_band] = n;
+            }
+            std::swap(above, cur);
+        }
+        shared = std::move(rc);
+    }
+
+    // Weighted sum of the sizes in eight blocks, all in zigzag order
+    template <size_t N>
+    static void outer_estimate(const std::array<const int16_t*, 8>& b, const int16_t (&w)[8][64], int16_t* o) {
+#if defined(__AVX2__)
+        const auto load = [](const int16_t* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); };
+        for (int k = 0; k < 64; k += 16) {
+            __m256i lo = _mm256_setzero_si256(), hi = lo;
+            for (size_t i = 0; i < N; i += 2) {
+                const __m256i x = _mm256_abs_epi16(load(b[i] + k)), y = _mm256_abs_epi16(load(b[i + 1] + k)), wx = load(w[i] + k), wy = load(w[i + 1] + k);
+                lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(x, y), _mm256_unpacklo_epi16(wx, wy)));
+                hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(x, y), _mm256_unpackhi_epi16(wx, wy)));
+            }
+            _mm256_store_si256(reinterpret_cast<__m256i*>(o + k), _mm256_packs_epi32(_mm256_srai_epi32(lo, 2), _mm256_srai_epi32(hi, 2)));
+        }
+#else
+        for (int k = 0; k < 64; ++k) {
+            int32_t s = 0;
+            for (size_t i = 0; i < N; ++i) s += int16_t(std::abs(int(b[i][k]))) * w[i][k]; // -32768 stays negative, as in the vector code
+            o[k] = sat16(s >> 2);
+        }
+#endif
+    }
 };
 
 } // namespace codec_jpeg_ctx

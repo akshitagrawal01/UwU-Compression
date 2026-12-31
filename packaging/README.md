@@ -36,4 +36,4 @@ To put an existing (for example profile-guided) library in the wheel instead of 
 | Linux x86-64, portable build | Cross compiled and run in an emulator without AVX2 |
 | macOS ARM64 | Compiled only, never run |
 
-There is no hand-written NEON code. The compiler vectorises the plain C++ code for ARM. Hand-written code should wait until somebody can measure it on a real ARM computer.
+The lossless photo coder has NEON code for ARM and SSE2 code for older PCs, which give the same files as AVX2. The rest is plain C++ that the compiler vectorises. Nobody has measured the speed on a real ARM computer yet.

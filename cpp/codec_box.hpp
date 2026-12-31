@@ -1,5 +1,5 @@
 #pragma once
-// The .uwu container: a 16-byte header, then chunks {name[4], u32 size, data} until the end of the file.
+// The .uwu container: a 16-byte header, then chunks {name[4], u32 size, u32 checksum, data} until the end of the file.
 // See docs/BITSTREAM_SPEC.md section 4.
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +11,7 @@
 namespace codec_box {
 
 constexpr size_t HEADER_BYTES = 16;
-constexpr size_t CHUNK_HEADER_BYTES = 8;
+constexpr size_t CHUNK_HEADER_BYTES = 12;
 constexpr size_t MAX_CHUNKS = 70000; // 65535 animation frames plus metadata
 
 enum class FileKind : uint8_t { Image = 0, Tiled = 1, Animation = 2, Jpeg = 3 };
@@ -32,6 +32,7 @@ struct View {
 struct Chunk {
     char name[5] = {};
     View v;
+    uint32_t crc = 0;
 };
 
 // Thrown when a valid file stops before the wanted part.
@@ -60,13 +61,18 @@ struct File {
 
 // Reads the whole file. Throws on anything that does not add up, on unknown chunks whose name starts
 // with a capital letter (a decoder must understand those), and on repeated chunks other than "FRAM".
-File parse(const uint8_t* blob, size_t len);
+// With `verify` it also reads all data and throws when a checksum does not match.
+File parse(const uint8_t* blob, size_t len, bool verify = true);
+
+// Throws when the checksum of a chunk does not match. It covers the file header, the chunk's name and size, and its data.
+void verify_chunk(const uint8_t* blob, const Chunk& c);
 
 // Finds the preview in the first bytes of a file. Returns {nullptr, 0} when the file has none and
 // throws NeedMore when blob ends too early to tell.
 View find_preview(const uint8_t* blob, size_t len, Header& head);
 
 std::vector<uint8_t> start_file(const Header& h);
+// `file` must begin with the header from start_file().
 void add_chunk(std::vector<uint8_t>& file, const char* name, const uint8_t* data, size_t size);
 void add_chunk(std::vector<uint8_t>& file, const char* name, const std::vector<uint8_t>& data);
 

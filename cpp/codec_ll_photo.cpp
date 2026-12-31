@@ -1,11 +1,15 @@
 // Photo model of the lossless codec.
 //
-// Every sample is predicted by three experts: a blend of 8 fixed predictors and two adaptive linear
-// filters (NLMS). They are blended by their recent errors and corrected by a context bias. The size
-// of the residual is one 16-way token whose probabilities are a weighted mix of adaptive tables;
-// sign and low bits follow. Entropy coder: six interleaved 32-bit rANS states over one word stream.
+// Rows are coded in groups of 16. All 16 rows advance together, each three pixels behind the row above
+// it, so every sample still sees its neighbours above and to the left, and the arithmetic of 16 samples
+// runs in one vector.
+// Prediction: four experts (a blend of fixed predictors, one adaptive filter per row, one shared
+// adaptive filter, and a least-squares filter fitted to the 16 rows above) are blended by their
+// recent errors. The size of the residual is one of 16 tokens, coded with the average of two or three
+// adaptive tables; sign and low bits follow. Entropy coder: 32 interleaved 32-bit rANS states over one
+// word stream.
 // All arithmetic is integer or plain IEEE single precision in a fixed order, so the AVX2 and the
-// scalar build give the same bytes.
+// plain C++ build give the same bytes.
 #include "codec_ll_photo.hpp"
 
 #include <algorithm>
@@ -13,38 +17,52 @@
 #include <cstring>
 #include <memory>
 
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
+#include "codec_ll_colour.hpp"
+#include "codec_simd16.hpp"
 
 #define INLINE inline __attribute__((always_inline))
 #define INLINE_L __attribute__((always_inline))
+// The large loops. Only AVX2 keeps everything in registers when they are one function; without it they stay apart,
+// which browsers also compile much sooner.
+#if defined(__AVX2__)
+#define BIG_L INLINE_L
+#define BIG INLINE
+#else
+#define BIG_L __attribute__((noinline))
+#define BIG BIG_L
+#endif
 
 namespace codec_ll::photo {
 namespace {
+using namespace simd16;
 
-constexpr int PAD = 8;        // padding samples on both sides of a row
+constexpr int L = 16;         // rows (lanes) per group
+constexpr int SKEW = 3;       // each row is this many pixels behind the row above
+constexpr int ABOVE = 3;      // rows of the group above that are read
+constexpr int MARGIN = 32;    // padding pixels on both sides of a stored row
+constexpr int RING = 16;      // steps kept of samples and residuals
+constexpr int ERING = 8;      // steps kept of prediction errors
+constexpr int LANES = 32;     // values stored per step: ABOVE + L, rounded up
+constexpr int NFIX = 4;       // fixed predictors
+constexpr int NEXP = 4;       // experts
+constexpr int MAXTAPS = 24;
+constexpr int TILE = 64;      // steps that share one least-squares fit
+constexpr int FIT_STEP = 4;   // every 4th step is used for the fit
 constexpr int NTOK = 16;      // residual size tokens
 constexpr int LV = 32;        // energy levels
-constexpr int NM = 4;         // probability tables per sample (the last one: channels 1 and 2 only)
 constexpr int PBITS = 15;     // probability resolution
-constexpr uint32_t PTOT = 1u << PBITS;
+constexpr int PTOT = 1 << PBITS;
+constexpr int SBITS = 10;     // resolution of the sign probability
 constexpr uint32_t RANS_LOW = 1u << 16;
-constexpr int BLOCK_SAMPLES = 1 << 16; // the rANS states restart after at least this many samples
+constexpr int BLOCK_SAMPLES = 1 << 18; // the rANS states restart after about this many samples
 
 constexpr int TOK_BASE[NTOK + 1] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 15, 19, 27, 43, 75, 139, 1163};
 constexpr int TOK_BITS[NTOK] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 5}; // the last token has 5 more bits
-constexpr int SBITS = 10;     // resolution of the sign probability
-constexpr int CTX_ENERGY = 0;             // error energy, size of the earlier channels' residuals
-constexpr int CTX_ENS = LV * 8;           // the same with the error of the fixed predictors
-constexpr int CTX_GRAD = 2 * LV * 8;      // gradients
-constexpr int CTX_SEEN = CTX_GRAD + 729;  // expected value: seen value (8 levels of trust), repeated area (8 levels)
-constexpr int NCTX = CTX_SEEN + 16 * 16;
+constexpr int CTX_ENERGY = 0;            // error energy, size of the earlier channels' residuals
+constexpr int CTX_GRAD = LV * 8;         // gradients
+constexpr int CTX_SEEN = CTX_GRAD + 365; // remembered value: 8 levels of trust, its token
+constexpr int NCTX = CTX_SEEN + 8 * 16;
 
-// First energy value of each level: 21 * (2^(level / 4) - 1), rounded up.
-constexpr uint16_t LEVEL_START[LV] = {
-    0, 4, 9, 15, 21, 29, 39, 50, 63, 79, 98, 121, 147, 179, 217, 262,
-    315, 379, 455, 545, 651, 779, 930, 1110, 1323, 1578, 1880, 2240, 2667, 3176, 3781, 4096};
 // Start tables by energy level: chance that the token is smaller than k, 16 bits, for a geometric law
 // with mean (2^(level / 4) - 1) / 2 + 0.15. Stored, because maths libraries round differently.
 alignas(32) constexpr uint16_t PRIOR[LV][16] = {
@@ -83,80 +101,43 @@ alignas(32) constexpr uint16_t PRIOR[LV][16] = {
 };
 
 struct Tables {
-    uint8_t tok[1024];       // residual size -> token
-    uint8_t lvl[4096];       // energy -> level
-    uint8_t cr[4096];        // residual sizes of the earlier channels -> 0..7
-    uint16_t rate[2][256];   // adaptation speed of the token tables, [1] for Kind::Match
-    uint16_t srate[256];     // adaptation speed of the sign tables
+    uint8_t tok[1024];     // residual size -> token
+    uint16_t rate[256];    // adaptation speed of the token tables
+    uint16_t srate[256];   // adaptation speed of the sign tables
+    uint16_t weight[8][2]; // share of tables 0 and 1, share of table 2, by trust in the remembered value
     alignas(32) uint16_t mask[NTOK][16]; // 0xFFFF where lane > token
+    uint8_t place[256][8]; // refill: which of the next words goes to which state
 
     Tables() {
-        for (int m = 0; m < 1024; ++m) {
-            int t = 0;
+        for (int m = 0, t = 0; m < 1024; ++m) {
             while (t < 15 && m >= TOK_BASE[t + 1]) ++t;
             tok[m] = uint8_t(t);
         }
-        for (int m = 0; m < 4096; ++m)
-            cr[m] = uint8_t(m < 1 ? 0 : m < 2 ? 1 : m < 3 ? 2 : m < 5 ? 3 : m < 8 ? 4 : m < 13 ? 5 : m < 25 ? 6 : 7);
-        for (int k = 0, l = 0; k < 4096; ++k) {
-            while (l + 1 < LV && k >= LEVEL_START[l + 1]) ++l;
-            lvl[k] = uint8_t(l);
-        }
         for (int n = 0; n < 256; ++n) {
-            for (int k = 0; k < 2; ++k)
-                rate[k][n] = uint16_t(std::min(65535.0, std::max(65536.0 / (k ? 60.0 : 160.0), 65536.0 / (n + 1.6))));
+            rate[n] = uint16_t(std::max(65536.0 / 100.0, std::min(65535.0, 65536.0 / (n + 1.6))));
             srate[n] = uint16_t(std::max(65536.0 / 128.0, 65536.0 / (n + 4.0)));
+        }
+        constexpr int SHARE[8] = {0, 1, 1, 2, 2, 3, 3, 3}; // quarters
+        for (int i = 0; i < 8; ++i) {
+            weight[i][0] = uint16_t(16250 * (4 - SHARE[i]) / 4);
+            weight[i][1] = uint16_t(32500 * SHARE[i] / 4);
         }
         for (int t = 0; t < NTOK; ++t)
             for (int k = 0; k < 16; ++k) mask[t][k] = k > t ? 0xFFFF : 0;
+        for (int m = 0; m < 256; ++m)
+            for (int k = 0, n = 0; k < 8; ++k) place[m][k] = uint8_t(m >> k & 1 ? n++ : 0);
     }
 };
 const Tables& tab() {
     static const Tables t;
     return t;
 }
-
-// ---------------------------------------------------------------- colour transforms
-inline void fwd_rct(int rct, int R, int G, int B, int16_t* c) {
-    int a, b, d;
-    switch (rct) {
-        case 0: { b = R - B; const int t = B + (b >> 1); d = G - t; a = t + (d >> 1); break; }
-        case 1: a = G; b = R - G; d = B - G; break;
-        case 2: a = R; b = G - R; d = B - R; break;
-        case 3: a = B; b = R - B; d = G - B; break;
-        case 4: a = G; b = R - G; d = B - ((R + G) >> 1); break;
-        case 5: a = G; b = B - G; d = R - ((B + G) >> 1); break;
-        case 6: a = R; b = G - R; d = B - ((R + G) >> 1); break;
-        case 7: a = R; b = B - R; d = G - ((R + B) >> 1); break;
-        case 8: a = B; b = G - B; d = R - ((B + G) >> 1); break;
-        case 9: a = B; b = R - B; d = G - ((B + R) >> 1); break;
-        default: a = R; b = G; d = B; break;
-    }
-    c[0] = int16_t(a); c[1] = int16_t(b); c[2] = int16_t(d);
-}
-
-inline void inv_rct(int rct, int a, int b, int d, int& R, int& G, int& B) {
-    switch (rct) {
-        case 0: { const int t = a - (d >> 1); G = d + t; B = t - (b >> 1); R = b + B; break; }
-        case 1: G = a; R = b + G; B = d + G; break;
-        case 2: R = a; G = b + R; B = d + R; break;
-        case 3: B = a; R = b + B; G = d + B; break;
-        case 4: G = a; R = b + G; B = d + ((R + G) >> 1); break;
-        case 5: G = a; B = b + G; R = d + ((B + G) >> 1); break;
-        case 6: R = a; G = b + R; B = d + ((R + G) >> 1); break;
-        case 7: R = a; B = b + R; G = d + ((R + B) >> 1); break;
-        case 8: B = a; G = b + B; R = d + ((B + G) >> 1); break;
-        case 9: B = a; R = b + B; G = d + ((B + R) >> 1); break;
-        default: R = a; G = b; B = d; break;
-    }
-}
+alignas(32) constexpr uint16_t RAMP[16] = {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60};
 
 // ---------------------------------------------------------------- entropy coder
-// All ones if c. Used where a branch would often be mispredicted.
-INLINE uint32_t mask_if(bool c) { return 0u - uint32_t(c); }
-
+// States 0..15 hold the tokens of the 16 lanes, 16..31 their signs and low bits.
 struct RansDec {
-    uint32_t a[3]{}, b[3]{}; // token states, sign states
+    alignas(32) uint32_t x[2 * L]{};
     const uint8_t* p;
     const uint8_t* end;     // end of the readable bytes
     std::vector<uint8_t> tail;
@@ -167,33 +148,42 @@ struct RansDec {
     void reserve(size_t need) {
         if (size_t(end - p) >= need || !tail.empty()) return;
         const size_t left = size_t(end - p);
-        tail.assign(left + need + 64, 0);
+        tail.assign(left + 2 * need, 0);
         if (left) std::memcpy(tail.data(), p, left);
         p = tail.data();
         end = tail.data() + tail.size();
-        zeros = need + 64;
+        zeros = 2 * need;
     }
     bool overrun() const { return p > end - zeros; }
     bool all_read() const { return p == end - zeros; }
-    static uint32_t rd16(const uint8_t* q) { return uint32_t(q[0]) | uint32_t(q[1]) << 8; }
     void start() {
-        for (uint32_t* x : {&a[0], &a[1], &a[2], &b[0], &b[1], &b[2]}) {
-            *x = rd16(p) | rd16(p + 2) << 16;
+        for (uint32_t& s : x) {
+            s = uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
             p += 4;
         }
     }
     bool ends_clean() const {
-        for (int c = 0; c < 3; ++c)
-            if (a[c] != RANS_LOW || b[c] != RANS_LOW) return false;
+        for (const uint32_t s : x)
+            if (s != RANS_LOW) return false;
         return true;
     }
-    INLINE void renorm(uint32_t& x) {
-        uint16_t w;
-        std::memcpy(&w, p, 2);
-        const uint32_t r = mask_if(x < RANS_LOW), y = (x << 16) | w;
-        x ^= (x ^ y) & r;
-        p += r & 2;
+    INLINE void refill(uint32_t& s) {
+        if (s < RANS_LOW) {
+            s = s << 16 | uint32_t(p[0]) | uint32_t(p[1]) << 8;
+            p += 2;
+        }
     }
+#if defined(__AVX2__)
+    INLINE __m256i refill(__m256i s, const Tables& T) {
+        const __m256i low = _mm256_cmpeq_epi32(_mm256_srli_epi32(s, 16), _mm256_setzero_si256());
+        const uint32_t m = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(low)));
+        const __m256i w = _mm256_permutevar8x32_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))),
+            _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(T.place[m]))));
+        p += 2 * __builtin_popcount(m);
+        return _mm256_blendv_epi8(s, _mm256_or_si256(_mm256_slli_epi32(s, 16), w), low);
+    }
+#endif
 };
 
 struct RansEnc {
@@ -203,12 +193,12 @@ struct RansEnc {
     std::vector<uint16_t> words;
 
     // One symbol of `bits` probability bits, then nraw plain bits (bits + nraw <= 16).
-    void put(int st, uint32_t start, uint32_t freq, int bits, int nraw = 0, uint32_t raw = 0) {
+    INLINE void put(int st, uint32_t start, uint32_t freq, int bits, int nraw = 0, uint32_t raw = 0) {
         ops.push_back({uint16_t(start), uint16_t(freq), uint8_t(bits), uint8_t(st), uint8_t(nraw), uint8_t(raw)});
     }
     void flush() {
         words.clear();
-        uint32_t x[6];
+        uint32_t x[2 * L];
         for (uint32_t& s : x) s = RANS_LOW;
         for (size_t i = ops.size(); i-- > 0;) {
             const Op& o = ops[i];
@@ -217,744 +207,698 @@ struct RansEnc {
             if (uint64_t(s) >= (uint64_t(f) << (32 - o.bits - o.nraw))) { words.push_back(uint16_t(s)); s >>= 16; }
             s = ((((s / f) << o.bits) + s % f + o.start) << o.nraw) | o.raw;
         }
-        for (const uint32_t s : x) {
+        for (const uint32_t s : x)
             for (int k = 0; k < 4; ++k) out.push_back(uint8_t(s >> (8 * k)));
-        }
-        for (size_t i = words.size(); i-- > 0;) {
-            out.push_back(uint8_t(words[i]));
-            out.push_back(uint8_t(words[i] >> 8));
-        }
+        const size_t at = out.size();
+        out.resize(at + 2 * words.size());
+        uint8_t* o = out.data() + at;
+        for (size_t i = words.size(); i-- > 0; o += 2) { o[0] = uint8_t(words[i]); o[1] = uint8_t(words[i] >> 8); }
         ops.clear();
     }
 };
 
 // ---------------------------------------------------------------- model state
 struct SignCtx { uint16_t p; uint8_t n; uint8_t pad; };
-struct Seen { uint16_t key; int16_t v; }; // last value seen after the same earlier channels; low 3 bits of key: how often it held
-constexpr int SEEN_BITS = 14;
+constexpr int SEEN_BITS = 14; // entry: value << 16 | check bits | trust (3 bits)
 
 struct alignas(64) Channel {
-    alignas(32) uint16_t cdf[NCTX][16]; // P(token < lane) * 65536, lane 0 is always 0
-    alignas(16) float mw[8][16][4];     // mixing weights by trust in the expected value and energy
-    alignas(32) int16_t w1[24 + 8];     // filter 1
-    alignas(32) int16_t w2[4][24 + 8];  // filter 2, one per activity class
-    alignas(16) int32_t be[4][4];       // average error of the experts by activity class
+    alignas(32) uint16_t cdf[NCTX][16];          // P(token < lane) * 65536, lane 0 is always 0
     uint8_t cnt[NCTX];
-    SignCtx sg[5 * LV * 32];
-    Seen seen[1 << SEEN_BITS];
-
-    void init() {
-        for (int i = 0; i < NCTX; ++i) {
-            for (int k = 0; k < 16; ++k) cdf[i][k] = uint16_t(k * 4096);
-            cnt[i] = 0;
-        }
-        for (int l = 0; l < LV; ++l)
-            for (int j = 0; j < 8; ++j)
-                for (const int o : {CTX_ENERGY, CTX_ENS}) {
-                    std::memcpy(cdf[o + l * 8 + j], PRIOR[l], 32);
-                    cnt[o + l * 8 + j] = 2;
-                }
-        std::memset(seen, 0, sizeof(seen));
-        std::memset(w1, 0, sizeof(w1));
-        std::memset(w2, 0, sizeof(w2));
-        // start as 0.35 N + 0.35 NE (Q13), relative to W
-        w1[6] = w1[7] = 2867;
-        for (auto& w : w2) w[6] = w[7] = 2867;
-        for (auto& r : be)
-            for (int k = 0; k < 4; ++k) r[k] = 1024;
-        for (auto& s : sg) s = {32768, 0, 0};
-    }
+    SignCtx sg[3][LV * 32];
+    uint32_t seen[1 << SEEN_BITS];
+    alignas(32) int16_t w1[MAXTAPS / 2][2][16];  // filter 1: one set of weights per lane, taps in pairs
+    int32_t w2[MAXTAPS];                         // filter 2: one set for all lanes, 8 more bits
+    // The last steps: lane k of the group is at index ABOVE + k, the rows of the group above come before.
+    // Row k at step s holds pixel s - SKEW * k.
+    alignas(64) int16_t v[RING][LANES], r[RING][LANES];       // samples, residual sizes
+    alignas(64) uint16_t efix[ERING][NFIX][LANES], eexp[ERING][NEXP][LANES]; // errors of predictors and experts
+    alignas(32) int16_t fit[TILE / FIT_STEP][MAXTAPS + 1][16];  // taps and target of the steps used for the fit
 };
 
-struct Rows {
-    int W;
-    size_t S;
-    int first, mask;              // row y is stored at (y + first) & mask
-    std::vector<int16_t> px[3];   // the last 4 rows of samples, or all rows
-    std::vector<uint16_t> ens[3]; // errors of the 8 fixed predictors, this row
-    std::vector<int16_t> up[3];   // per sample, from the row above: 8 error sums, then the 8 predictors without W
-    std::vector<uint16_t> ex[3], exN[3]; // errors of the experts, their sums over NW, 2N, NE for the next row
-    std::vector<uint16_t> ar[3];  // residual sizes of this row and the previous row
-    std::vector<uint16_t> eN[3];  // 4N + 2NW + 2NE + NN of the residual sizes
-    std::vector<uint16_t> aN[3];  // |N - NW| + |N - NE| + |N - NN|
-    std::vector<uint16_t> gN[3];  // gradient context without its W part
-
-    Rows(int w, int h, bool all) : W(w), S(size_t(w) + 2 * PAD), first(all ? 4 : 0), mask(all ? -1 : 3) {
-        for (int c = 0; c < 3; ++c) {
-            px[c].assign((all ? size_t(h) + 4 : 4) * S, 0);
-            ens[c].assign(8 * S, 0); up[c].assign(16 * S, 0);
-            ex[c].assign(4 * S, 0); exN[c].assign(4 * S, 0);
-            ar[c].assign(2 * S, 0);
-            eN[c].assign(S, 0); aN[c].assign(S, 0); gN[c].assign(S, 40 * 9 + 4);
-        }
-    }
-    int16_t* row(int c, int y) { return px[c].data() + size_t((y + first) & mask) * S + PAD; }
-    uint16_t* res(int c, int y) { return ar[c].data() + size_t(y & 1) * S + PAD; }
-
-    // Prepares the values the next row takes from row y.
-    template <bool FAST>
-    void finish(int c, int y) {
-        int16_t* r = row(c, y);
-        const int16_t* n = row(c, y - 1);
-        r[-1] = r[0];
-        for (int k = 0; k < PAD; ++k) r[W + k] = r[W - 1];
-        auto pad = [&](std::vector<uint16_t>& e, int L) {
-            uint16_t* a = e.data() + size_t(PAD) * L;
-            for (int k = 0; k < L; ++k) { a[k - L] = a[k]; a[size_t(W) * L + k] = a[size_t(W - 1) * L + k]; }
-            return a;
-        };
-        const uint16_t* e = pad(ens[c], 8);
-        int16_t* u = up[c].data() + PAD * 16;
-        for (int x = 0; !FAST && x < W; ++x, e += 8, u += 16) {
-            for (int k = 0; k < 8; ++k) u[k] = int16_t(2 * e[k] + e[k - 8] + e[k + 8]);
-            const int N = r[x], NW = r[x - 1], NE = r[x + 1];
-            u[8] = int16_t(8 * N); u[9] = 0; u[10] = int16_t(4 * NE); u[11] = int16_t(8 * (N - NW));
-            u[12] = 0; u[13] = int16_t(8 * (NE - N)); u[14] = int16_t(12 * N - 4 * n[x]); u[15] = 0;
-        }
-        const uint16_t* a4 = pad(ex[c], 4);
-        uint16_t* o4 = exN[c].data() + size_t(PAD) * 4;
-        for (ptrdiff_t i = 0; i < ptrdiff_t(W) * 4; ++i) o4[i] = uint16_t(2 * a4[i] + a4[i - 4] + a4[i + 4]);
-        uint16_t* a = res(c, y);
-        const uint16_t* b = res(c, y + 1); // still the row above y
-        a[-1] = 0; a[W] = a[W - 1];
-        uint16_t *en = eN[c].data() + PAD, *an = aN[c].data() + PAD, *gn = gN[c].data() + PAD;
-        for (int x = 0; x < W; ++x) en[x] = uint16_t(4 * a[x] + 2 * (a[x - 1] + a[x + 1]) + b[x]);
-        for (int x = 0; x < W; ++x) {
-            const int p = r[x + 1] - r[x], q = r[x] - r[x - 1], s = r[x] - n[x];
-            an[x] = uint16_t((p < 0 ? -p : p) + (q < 0 ? -q : q) + (s < 0 ? -s : s));
-            gn[x] = uint16_t((quant(p) + 4) * 81 + (quant(q) + 4) * 9 + 4);
-        }
-    }
-    static inline int quant(int d) { // gradient -> -4..4
-        return (d > 0) + (d > 2) + (d > 6) + (d > 20) - (d < 0) - (d < -2) - (d < -6) - (d < -20);
-    }
+struct Rows { // one channel
+    std::vector<int16_t> above[ABOVE], above_r[ABOVE]; // the last rows of the group above
+    std::vector<uint16_t> above_fix, above_exp;        // errors of the last row
+    std::vector<int16_t> px, res;                      // the current group: [step][lane]
+    std::vector<int32_t> cov;                          // per tile: sums of products of the taps
+    std::vector<int16_t> w3;                           // per tile: fitted weights
 };
 
-inline int iabs(int v) { return v < 0 ? -v : v; }
+constexpr int NCOV = (MAXTAPS + 1) * (MAXTAPS + 2) / 2;
+constexpr int taps(int ch) { return 16 + 4 * ch; }
 
-inline float hsum8(const float* v) {
-    return ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+// Sums of products over the stored steps: a[i * (i + 1) / 2 + j], j <= i. Exact integers.
+void accumulate(const int16_t (*x)[MAXTAPS + 1][16], int steps, int n, int32_t* a) {
+    for (int i = 0; i <= n; ++i)
+        for (int j = 0; j <= i; j += 4) {
+            D s0 = dset(0), s1 = s0, s2 = s0, s3 = s0;
+            const int k = std::min(i - j + 1, 4); // products beyond the diagonal are not stored
+            for (int t = 0; t < steps; ++t) {
+                const V xi = load(x[t][i]);
+                s0 = dadd(s0, madd(xi, load(x[t][j])));
+                if (k > 1) s1 = dadd(s1, madd(xi, load(x[t][j + 1])));
+                if (k > 2) s2 = dadd(s2, madd(xi, load(x[t][j + 2])));
+                if (k > 3) s3 = dadd(s3, madd(xi, load(x[t][j + 3])));
+            }
+            *a++ = dsum(s0);
+            if (k > 1) *a++ = dsum(s1);
+            if (k > 2) *a++ = dsum(s2);
+            if (k > 3) *a++ = dsum(s3);
+        }
 }
-#if defined(__AVX2__)
-inline float hsum(__m256 v) {
-    const __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    const __m128 b = _mm_add_ps(a, _mm_movehl_ps(a, a));
-    return _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+
+// Least squares: weights (Q13) that predict the target from n taps. l, m, r: sums of this tile and its neighbours.
+void solve(const int32_t* l, const int32_t* m, const int32_t* r, int n, int16_t* w) {
+    alignas(32) float A[MAXTAPS][32];
+    for (int i = 0, k = 0; i <= n; ++i)
+        for (int j = 0; j <= i; ++j, ++k)
+            if (j < n) A[j][i] = float(2 * m[k] + l[k] + r[k]);
+    float inv[MAXTAPS], x[MAXTAPS];
+    for (int k = 0; k < n; ++k) A[k][k] += 32.0f;
+    for (int k = 0; k < n; ++k) {
+        inv[k] = 1.0f / std::max(A[k][k], 8.0f);
+        for (int i = k + 1; i < n; ++i) {
+            const float f = A[k][i] * inv[k];
+            for (int j = i; j <= n; ++j) A[i][j] -= f * A[k][j];
+        }
+    }
+    for (int k = n - 1; k >= 0; --k) {
+        float s = A[k][n];
+        for (int j = k + 1; j < n; ++j) s -= A[k][j] * x[j];
+        x[k] = std::max(-3.9f, std::min(3.9f, s * inv[k]));
+        w[k] = int16_t(std::lrintf(x[k] * 8192.0f));
+    }
 }
-#endif
 
 // ---------------------------------------------------------------- one stripe
-// FAST: the median predictor and one filter, fewer tables.
-template <bool ENC, Kind KIND>
+template <bool ENC, bool SEEN>
 struct Stripe {
-    static constexpr bool FAST = KIND == Kind::Fast, MATCH = KIND == Kind::Match;
-    // Does channel CH use probability table k?
-    template <int CH>
-    static constexpr bool uses(int k) { return k == 1 ? !FAST : k == 3 ? (CH == 2 || (CH == 1 && !FAST) || MATCH) : true; }
-    template <int CH>
-    static constexpr int count() { return int(uses<CH>(0)) + int(uses<CH>(1)) + int(uses<CH>(2)) + int(uses<CH>(3)); }
-
     const Tables& T = tab();
+    const int W, steps, tiles;
     std::unique_ptr<Channel[]> C{new Channel[3]};
-    Rows R;
-    RansDec* D = nullptr;
-    RansEnc* E = nullptr;
-    uint64_t hist[3]{};   // last 4 samples of the row, newest in the top lane
+    Rows R[3];
+    RansDec* rd = nullptr;
+    RansEnc* re = nullptr;
 
-    // Repeated areas: a position whose surroundings were the same as those of the current sample.
-    // It is followed along the row until it stops predicting well.
-    struct Follow { uint32_t pos; int run; }; // pos 0: none; run: samples predicted right so far
-    std::vector<uint32_t> last;               // surroundings -> position
-    int last_shift = 0;
-    Follow fol[3]{};                          // for x of channels 0, 1, 2
-    int run[3]{};
+    // What a channel still has to learn from its last step. This is done while the tokens of the next
+    // channel are coded, because each of the two leaves the processor waiting for the other half of the time.
+    struct Pending {
+        bool any = false;
+        alignas(32) uint16_t energy[L], grad[L];
+        alignas(32) int16_t neg[L], pred[L];
+        alignas(32) int32_t tok[L];
+        uint16_t seen_ctx[L], key[L];
+        uint8_t trust[L];
+        uint32_t* seen[L];
+        SignCtx* sign[L];
+        const int16_t* val;
+    } pend[3];
 
-    Stripe(int W, int H) : R(W, H, MATCH) {
-        if (MATCH) {
-            int b = 12;
-            while (b < 20 && (size_t(1) << b) < size_t(W) * size_t(H)) ++b;
-            last.assign(size_t(1) << b, 0);
-            last_shift = 64 - b;
-        }
-        init<0>(); init<1>(); init<2>();
-    }
-    template <int CH>
-    void init() {
-        C[CH].init();
-        for (auto& g : C[CH].mw)
-            for (auto& r : g)
-                for (int k = 0; k < NM; ++k) r[k] = uses<CH>(k) ? 1.0f / float(count<CH>()) : 0.0f;
-    }
-
-    struct RowPtr {
-        int16_t *r0, *r1, *r2, *r3;
-        uint16_t *ens, *ex, *exN, *res, *eN, *aN, *gN;
-        int16_t* up;
-    };
-    RowPtr rp[3];
-
-    void begin_row(int y) {
+    explicit Stripe(int w) : W(w), steps(w + SKEW * (L - 1)), tiles((steps + TILE - 1) / TILE) {
+        const size_t n = size_t(W) + 2 * MARGIN;
         for (int c = 0; c < 3; ++c) {
-            RowPtr& p = rp[c];
-            p.r0 = R.row(c, y); p.r1 = R.row(c, y - 1); p.r2 = R.row(c, y - 2); p.r3 = R.row(c, y - 3);
-            for (int k = 1; k <= PAD; ++k) p.r0[-k] = p.r1[0];
-            hist[c] = uint64_t(uint16_t(p.r1[0])) * 0x0001000100010001ULL;
-            p.ens = R.ens[c].data() + PAD * 8; p.up = R.up[c].data() + PAD * 16;
-            p.ex = R.ex[c].data() + PAD * 4; p.exN = R.exN[c].data() + PAD * 4;
-            for (int k = 0; k < 8; ++k) p.ens[k - 8] = uint16_t(p.up[k]) >> 2;
-            for (int k = 0; k < 4; ++k) p.ex[k - 4] = p.exN[k] >> 2;
-            p.res = R.res(c, y);
-            p.res[-1] = p.res[-2] = 0;
-            p.eN = R.eN[c].data() + PAD;
-            p.aN = R.aN[c].data() + PAD;
-            p.gN = R.gN[c].data() + PAD;
+            Channel& q = C[c];
+            std::memset(static_cast<void*>(&q), 0, sizeof(q));
+            for (int i = 0; i < NCTX; ++i)
+                for (int k = 0; k < 16; ++k) q.cdf[i][k] = uint16_t(k * 4096);
+            for (int l = 0; l < LV; ++l)
+                for (int j = 0; j < 8; ++j) {
+                    std::memcpy(q.cdf[CTX_ENERGY + l * 8 + j], PRIOR[l], 32);
+                    q.cnt[CTX_ENERGY + l * 8 + j] = 2;
+                }
+            for (auto& g : q.sg)
+                for (SignCtx& s : g) s = {32768, 0, 0};
+            // all filters start as 0.35 N + 0.35 NE (Q13), relative to W
+            for (auto& half : q.w1[3])
+                for (int16_t& x : half) x = 2867;
+            q.w2[6] = q.w2[7] = 2867 << 8;
+            Rows& r = R[c];
+            for (int k = 0; k < ABOVE; ++k) { r.above[k].assign(n, 0); r.above_r[k].assign(n, 0); }
+            r.above_fix.assign(n * NFIX, 0);
+            r.above_exp.assign(n * NEXP, 0);
+            r.px.assign(size_t(steps) * L, 0);
+            r.res.assign(size_t(steps) * L, 0);
+            r.cov.assign(size_t(tiles + 2) * NCOV, 0); // an empty tile at both ends
+            r.w3.assign(size_t(tiles) * MAXTAPS, 0);
+            for (int t = 0; t < tiles; ++t) r.w3[size_t(t) * MAXTAPS + 6] = r.w3[size_t(t) * MAXTAPS + 7] = 2867;
         }
     }
-    void end_row(int y) {
-        for (int c = 0; c < 3; ++c) R.template finish<FAST>(c, y);
+    int16_t* sample(int c, int row) { return R[c].px.data() + SKEW * row * L + row; } // pixel x is at [x * L]
+
+    // Codes the next `rows` (up to 16) rows.
+    void group(int rows) {
+        for (int c = 0; c < 3; ++c)
+            for (int s = -RING; s < 0; ++s) {
+                Channel& q = C[c];
+                rows_above(c, s);
+                store(q.v[s & (RING - 1)] + ABOVE, set(R[c].above[ABOVE - 1][MARGIN]));
+                store(q.r[s & (RING - 1)] + ABOVE, set(0));
+                for (auto& e : q.efix[s & (ERING - 1)]) store(e + ABOVE, set(0));
+                for (auto& e : q.eexp[s & (ERING - 1)]) store(e + ABOVE, set(0));
+            }
+        int s = 0;
+        const int full = rows == L ? W : 0; // steps SKEW * (L - 1) .. full - 1 have all lanes inside the picture
+        const auto edge = [&](int to) {
+            for (; s < to; ++s) { step<0, false>(s, rows); step<1, false>(s, rows); step<2, false>(s, rows); }
+        };
+        edge(std::min(SKEW * (L - 1), steps));
+        for (; s < full; ++s) { step<0, true>(s, rows); step<1, true>(s, rows); step<2, true>(s, rows); }
+        learn_all<2>();
+        edge(steps);
+        for (int c = 0; c < 3; ++c) end_group(c);
     }
 
-    // Work values of one sample. A pixel loop step codes channel 0 at x + 2, channel 1 at x + 1 and
-    // channel 2 at x. These three do not depend on each other, so their phases run interleaved.
-    struct Tmp {
-        int x, Wv, p8, pr, fr, ps, lo, hi, ln, ab, L0, v, t, cc;
-        int trust, tc, cd; // seen value: 0 = none, its token, its distance to the prediction
-        bool flip;
-        uint32_t key;
-        uint64_t h;
-        uint16_t* cdf[NM];
-        uint8_t* cnt[NM];
-        float* mw;
-        Seen* sn;
-        int16_t *w1, *w2;
-#if defined(__AVX2__)
-        __m128i vP, dB, ex; // predictors * 8, taps of the earlier channels, experts * 8
-        __m256i dA;
-#else
-        int16_t P[8], dx[24];
-        int ex[4];
-#endif
-    };
+private:
+    void rows_above(int c, int s) {
+        Channel& q = C[c];
+        const Rows& r = R[c];
+        const int last = W + 2 * MARGIN - 1;
+        for (int j = 0; j < ABOVE; ++j) {
+            const size_t a = size_t(std::min(MARGIN + s + SKEW * (ABOVE - j), last));
+            q.v[s & (RING - 1)][j] = r.above[j][a];
+            q.r[s & (RING - 1)][j] = r.above_r[j][a];
+        }
+        const size_t a = size_t(std::min(MARGIN + s + SKEW, last));
+        for (int j = 0; j < NFIX; ++j) q.efix[s & (ERING - 1)][j][ABOVE - 1] = r.above_fix[a * NFIX + size_t(j)];
+        for (int j = 0; j < NEXP; ++j) q.eexp[s & (ERING - 1)][j][ABOVE - 1] = r.above_exp[a * NEXP + size_t(j)];
+    }
 
-    // Phase 1: fixed predictors (weighted by 1 / error^2 around the sample) and local activity.
+    void end_group(int c) {
+        Rows& r = R[c];
+        for (int j = 0; j < ABOVE; ++j) {
+            const int k = L - ABOVE + j;
+            int16_t *a = r.above[j].data() + MARGIN, *b = r.above_r[j].data() + MARGIN;
+            const int16_t *p = r.px.data() + SKEW * k * L + k, *q = r.res.data() + SKEW * k * L + k;
+            for (int x = 0; x < W; ++x) { a[x] = p[size_t(x) * L]; b[x] = q[size_t(x) * L]; }
+            for (int x = 1; x <= MARGIN; ++x) { a[-x] = a[0]; b[-x] = 0; }
+            for (int x = W; x < W + MARGIN; ++x) { a[x] = a[W - 1]; b[x] = b[W - 1]; }
+        }
+        const auto pad = [&](std::vector<uint16_t>& e, ptrdiff_t n) {
+            uint16_t *first = e.data() + MARGIN * n, *last = first + (W - 1) * n;
+            for (ptrdiff_t x = 1; x <= MARGIN; ++x)
+                for (ptrdiff_t j = 0; j < n; ++j) { first[j - x * n] = first[j]; last[j + x * n] = last[j]; }
+        };
+        pad(r.above_fix, NFIX);
+        pad(r.above_exp, NEXP);
+        for (int t = 0; t < tiles; ++t) {
+            const int32_t* m = r.cov.data() + size_t(t + 1) * NCOV;
+            solve(m - NCOV, m, m + NCOV, taps(c), r.w3.data() + size_t(t) * MAXTAPS);
+        }
+    }
+
+    INLINE void adapt(Channel& q, int i, V mask) {
+        const int n = q.cnt[i];
+        const V c = load(q.cdf[i]);
+        store(q.cdf[i], add(sub(c, vxor(mulhi_u(vxor(c, mask), set(T.rate[n])), mask)), mask));
+        q.cnt[i] = uint8_t(n + (n < 255));
+    }
     template <int CH>
-    INLINE void phase1(Tmp& z, int x) {
-        const RowPtr& p = rp[CH];
-        const uint64_t h = hist[CH];
-        z.h = h; z.x = x;
-        const int Wv = int16_t(h >> 48), WW = int16_t(h >> 32);
-        const int N = p.r1[x], NW = p.r1[x - 1], NE = p.r1[x + 1];
-        z.Wv = Wv;
-        const int mx = std::max(N, Wv), mn = std::min(N, Wv);
-        const int med = std::max(mn, std::min(mx, N + Wv - NW));
-        const int gi = p.gN[x] + Rows::quant(NW - Wv);
-        z.flip = gi < 364;
-        const int fm = int(mask_if(z.flip));
-        z.cc = (gi ^ fm) + (729 & fm); // 728 - gi if flipped
-        if constexpr (FAST) {
-            z.ps = 8 * med;
-            z.ab = 0;
+    BIG void learn(int k) {
+        Channel& q = C[CH];
+        const Pending& b = pend[CH];
+        const int t = b.tok[k];
+        const V mask = load(T.mask[t]);
+        adapt(q, b.energy[k], mask);
+        adapt(q, b.grad[k], mask);
+        SignCtx& g = *b.sign[k];
+        g.p = uint16_t(int(g.p) + (((int(uint16_t(b.neg[k])) - int(g.p)) * (int(T.srate[g.n]) & -int(t != 0))) >> 16));
+        g.n = uint8_t(g.n + int((g.n < 255) & (t != 0)));
+        if constexpr (SEEN && CH > 0) {
+            adapt(q, b.seen_ctx[k], mask);
+            const uint32_t val = uint16_t(b.val[k]), old = *b.seen[k] >> 16;
+            const int trust = b.trust[k];
+            *b.seen[k] = uint32_t(b.key[k]) | uint32_t(1 + (old == val ? std::min(6, trust) : 0)) | (trust < 3 ? val : old) << 16;
+        }
+    }
+    template <int CH>
+    void learn_all() {
+        for (int k = 0; pend[CH].any && k < L; ++k) learn<CH>(k);
+        pend[CH].any = false;
+    }
+
+    // Codes one sample in each lane. ALL: every lane is inside the picture.
+    template <int CH, bool ALL>
+    BIG void step(int s, int rows) {
+        Channel& q = C[CH];
+        rows_above(CH, s);
+        // Row `up` above, column x + dx
+        const auto at = [&](const Channel& f, int up, int dx) INLINE_L { return load(f.v[(s - SKEW * up + dx) & (RING - 1)] + ABOVE - up); };
+        const auto res = [&](int up, int dx) INLINE_L { return load(q.r[(s - SKEW * up + dx) & (RING - 1)] + ABOVE - up); };
+        const int e0 = (s - SKEW) & (ERING - 1), e1 = (e0 - 1) & (ERING - 1), e2 = (e0 + 1) & (ERING - 1), e3 = (s - 1) & (ERING - 1);
+        // 2 N + NW + NE + 2 W of the errors
+        const auto near = [&](const auto& e, int j) INLINE_L {
+            return add(add(shl<1>(add(load(e[e0][j] + ABOVE - 1), load(e[e3][j] + ABOVE))), load(e[e1][j] + ABOVE - 1)), load(e[e2][j] + ABOVE - 1));
+        };
+
+        // Fixed predictors * 8, weighted by about 1 / error^2.
+        const V w = at(q, 0, -1), ww = at(q, 0, -2), n = at(q, 1, 0), nw = at(q, 1, -1), ne = at(q, 1, 1), nn = at(q, 2, 0);
+        const V w8 = shl<3>(w), n8 = shl<3>(n), ne8 = shl<3>(ne);
+        const V fix[NFIX] = {sub(add(n8, w8), shl<3>(nw)), sub(add(w8, ne8), n8), sub(add(n8, shl<2>(n)), shl<2>(nn)), sub(add(w8, shl<2>(w)), shl<2>(ww))};
+        F2 num = fset(0), den = num;
+        for (int j = 0; j < NFIX; ++j) {
+            const F2 g = inv2(from_u16(near(q.efix, j)) + fset(1));
+            num = num + g * from_i16(fix[j]);
+            den = den + g;
+        }
+        const V lo = vmin(vmin(n8, w8), ne8), hi = vmax(vmax(n8, w8), ne8);
+        V ex[NEXP];
+        ex[0] = vmax(lo, vmin(hi, packs(round(num / den))));
+
+        // Adaptive filters on differences to W; earlier channels: differences to their W.
+        constexpr int N = taps(CH);
+        V d[MAXTAPS];
+        const V tap[16] = {at(q, 0, -4), at(q, 0, -3), ww, at(q, 1, 2), at(q, 1, -2), nw, n, ne,
+                           at(q, 2, -2), at(q, 2, -1), nn, at(q, 2, 1), at(q, 3, -1), at(q, 3, 0), at(q, 3, 1), at(q, 3, 2)};
+        for (int j = 0; j < 16; ++j) d[j] = sub(tap[j], w);
+        const auto cross = [&](int o, const Channel& f) INLINE_L {
+            const V b = at(f, 0, -1);
+            d[o] = sub(at(f, 1, -1), b); d[o + 1] = sub(at(f, 1, 0), b); d[o + 2] = sub(at(f, 1, 1), b); d[o + 3] = sub(at(f, 0, 0), b);
+        };
+        if constexpr (CH > 0) cross(16, C[CH - 1]);
+        if constexpr (CH > 1) cross(20, C[0]);
+        V dl[N / 2], dh[N / 2];
+        const D zero = dset(0);
+        D2 len{zero, zero}, s1 = len, s2 = len, s3 = len;
+        const int16_t* w3 = R[CH].w3.data() + size_t(s / TILE) * MAXTAPS;
+        for (int j = 0; j < N / 2; ++j) {
+            const auto both = [](int a, int b) { return dset(int(uint32_t(uint16_t(a)) | uint32_t(uint16_t(b)) << 16)); };
+            dl[j] = zip_lo(d[2 * j], d[2 * j + 1]);
+            dh[j] = zip_hi(d[2 * j], d[2 * j + 1]);
+            len = dadd(len, D2{madd(dl[j], dl[j]), madd(dh[j], dh[j])});
+            s1 = dadd(s1, D2{madd(dl[j], load(q.w1[j][0])), madd(dh[j], load(q.w1[j][1]))});
+            const D g2 = both(q.w2[2 * j] >> 8, q.w2[2 * j + 1] >> 8);
+            s2 = dadd(s2, D2{madd16(dl[j], g2), madd16(dh[j], g2)});
+            const D g3 = both(w3[2 * j], w3[2 * j + 1]);
+            s3 = dadd(s3, D2{madd16(dl[j], g3), madd16(dh[j], g3)});
+        }
+        const auto filtered = [&](D2 x) INLINE_L {
+            const D r = dset(512);
+            return vmax(set(-4096), vmin(set(4088), adds(w8, packs(dsar<10>(dadd(x, D2{r, r}))))));
+        };
+        ex[1] = filtered(s1);
+        ex[2] = filtered(s2);
+        ex[3] = filtered(s3);
+
+        // Blend of the experts by about 1 / error^4.
+        const V l0 = near(q.eexp, 0), l1 = near(q.eexp, 1);
+        num = den = fset(0);
+        for (int j = 0; j < NEXP; ++j) {
+            const F2 g = inv4(from_u16(j == 0 ? l0 : j == 1 ? l1 : near(q.eexp, j)) + fset(60));
+            num = num + g * from_i16(ex[j]);
+            den = den + g;
+        }
+        V p8 = packs(round(num / den));
+        if constexpr (CH == 0) p8 = vmax(sub(lo, set(128)), vmin(add(hi, set(128)), p8));
+        p8 = add(p8, set(4));
+        const V pred = sar<3>(p8), frac = vand(p8, set(7));
+
+        // Contexts.
+        const V en = add(add(shl<2>(add(res(1, 0), res(0, -1))), shl<1>(add(res(1, -1), res(1, 1)))), add(res(2, 0), res(0, -2)));
+        const V energy = add(add(en, shr<1>(en)), sub(shr<1>(l1), shr<4>(l1)));
+        const D2 eb = bits(from_u16(energy) + fset(21)); // 4 levels per octave of energy + 21
+        const D off21 = dset(-0x41A80000);
+        const V level = vmin(set(LV - 1), packs(dsar<21>(dadd(eb, D2{off21, off21}))));
+        V cr = set(0);
+        if constexpr (CH > 0) {
+            V c = load(C[0].r[s & (RING - 1)] + ABOVE);
+            if constexpr (CH == 2) c = shr<1>(add(add(c, set(1)), shl<1>(load(C[1].r[s & (RING - 1)] + ABOVE))));
+            for (const int t : {0, 1, 2, 4, 7, 12, 24}) cr = sub(cr, gt(c, set(t)));
+        }
+        const auto quant = [&](V x) INLINE_L { // gradient -> -4..4
+            const V a = vabs(x);
+            V m = set(0);
+            for (const int t : {0, 2, 6, 20}) m = sub(m, gt(a, set(t)));
+            return sign(m, x);
+        };
+        const V grad = add(add(mul(quant(sub(ne, n)), set(81)), mul(quant(sub(n, nw)), set(9))), quant(sub(nw, w)));
+        const V flip = vand(gt(set(0), grad), set(1));
+
+        if constexpr (SEEN) learn_all<CH>(); // only true after an edge step
+        Pending& b = pend[CH];
+        alignas(32) uint16_t sctx[L];
+        store(b.energy, add(shl<3>(level), cr));
+        store(b.grad, add(vabs(grad), set(CTX_GRAD)));
+        store(b.pred, pred);
+        store(sctx, add(shl<5>(level), add(shl<2>(frac), shl<1>(flip))));
+
+        // Tokens of all lanes, then signs and low bits.
+        int16_t *vals = q.v[s & (RING - 1)] + ABOVE, *sizes = q.r[s & (RING - 1)] + ABOVE;
+        int16_t* px = R[CH].px.data() + size_t(s) * L;
+        b.val = vals;
+        alignas(32) int16_t val[L], size[L];
+        alignas(32) int32_t range[L], pneg[L]; // range: start | end << 16
+        const auto out = [&](int k) INLINE_L { const int x = s - SKEW * k; return !ALL && (x < 0 || x >= W || k >= rows); };
+        constexpr bool MEM = SEEN && CH > 0;
+        uint8_t mem_tok[L], mem_side[L];
+        if constexpr (MEM) remember<CH, ALL>(s, rows, pred, mem_tok, mem_side);
+        constexpr int BEFORE = (CH + 2) % 3;
+        [[maybe_unused]] const bool teach = ALL && pend[BEFORE].any;
+        const auto tokens = [&]() BIG_L {
+            for (int k = 0; k < L; ++k) {
+                if (out(k)) { b.tok[k] = 0; range[k] = 0; continue; }
+                V m;
+                if constexpr (MEM) {
+                    const uint16_t* g = T.weight[b.trust[k]];
+                    const V g0 = set(g[0]);
+                    m = add(add(mulhi_u(load(q.cdf[b.energy[k]]), g0), mulhi_u(load(q.cdf[b.grad[k]]), g0)), mulhi_u(load(q.cdf[b.seen_ctx[k]]), set(g[1])));
+                } else {
+                    m = add(mulhi_u(load(q.cdf[b.energy[k]]), set(16250)), mulhi_u(load(q.cdf[b.grad[k]]), set(16250)));
+                }
+                m = add(m, load(RAMP));
+                alignas(32) uint16_t cum[18];
+                store(cum, m);
+                cum[16] = uint16_t(PTOT);
+                int t;
+                if constexpr (ENC) {
+                    t = T.tok[std::abs(px[k] - b.pred[k])];
+                    re->put(k, cum[t], uint32_t(cum[t + 1] - cum[t]), PBITS);
+                } else {
+                    const int slot = int(rd->x[k] & uint32_t(PTOT - 1));
+                    t = 15 - count(gt(m, set(slot)));
+                }
+                b.tok[k] = t;
+                range[k] = int32_t(uint32_t(cum[t]) | uint32_t(cum[t + 1]) << 16);
+                if constexpr (ALL) if (teach) learn<BEFORE>(k);
+            }
+        };
+        tokens();
+        if constexpr (ALL) pend[BEFORE].any = false;
+        for (int k = 0; k < L; ++k) {
+            if (out(k)) continue;
+            const int t = b.tok[k];
+            int side = 0;
+            if constexpr (MEM) side = mem_tok[k] == t ? mem_side[k] : 0;
+            b.sign[k] = &q.sg[side][sctx[k] + int(t == 1)];
+            pneg[k] = std::max(20, std::min(1004, b.sign[k]->p >> (16 - SBITS)));
+        }
+        if constexpr (ENC) {
+            for (int k = 0; k < L; ++k) {
+                if (out(k)) continue;
+                const int e = px[k] - b.pred[k], m = std::abs(e), t = b.tok[k], bitsn = TOK_BITS[t], p = pneg[k];
+                val[k] = px[k];
+                size[k] = int16_t(m);
+                if (t) re->put(L + k, uint32_t(e < 0 ? 0 : p), uint32_t(e < 0 ? p : (1 << SBITS) - p), SBITS, bitsn, uint32_t(m - TOK_BASE[t]) & ((1u << bitsn) - 1));
+            }
+            for (int k = 0; k < L; ++k)
+                if (!out(k) && b.tok[k] == 15) re->put(L + k, uint32_t(size[k] - TOK_BASE[15]) >> 5, 1, 5);
+        } else {
+            decode<ALL>(s, rows, b.tok, range, pneg, b.pred, val, size);
+            for (int k = 0; !ALL && k < L; ++k)
+                if (!out(k)) px[k] = val[k];
+            if constexpr (ALL) store(px, load(val));
+        }
+        if constexpr (!ALL) {
+            const int p = (s - 1) & (RING - 1);
+            for (int k = 0; k < L; ++k)
+                if (out(k)) {
+                    const bool left = s < SKEW * k; // left of the picture: the sample above; right of it: repeat the last one
+                    val[k] = q.v[p][ABOVE + k - int(left)];
+                    size[k] = left ? int16_t(0) : q.r[p][ABOVE + k];
+                }
+        }
+        const V v = load(val);
+        store(vals, v);
+        store(sizes, load(size));
+        store(R[CH].res.data() + size_t(s) * L, load(size));
+        store(b.neg, gt(pred, v));
+        if constexpr (ALL) b.any = true;
+        else for (int k = 0; k < L; ++k) if (!out(k)) learn<CH>(k);
+
+        // Update the predictors.
+        const V v8 = shl<3>(v);
+        const int e = s & (ERING - 1);
+        for (int j = 0; j < NFIX; ++j) store(q.efix[e][j] + ABOVE, vabs(sub(v8, fix[j])));
+        for (int j = 0; j < NEXP; ++j) store(q.eexp[e][j] + ABOVE, vabs(sub(v8, ex[j])));
+        if (const int x = s - SKEW * (L - 1); x >= 0) {
+            uint16_t *f = R[CH].above_fix.data() + size_t(MARGIN + x) * NFIX, *g = R[CH].above_exp.data() + size_t(MARGIN + x) * NEXP;
+            for (int j = 0; j < NFIX; ++j) f[j] = q.efix[e][j][ABOVE + L - 1];
+            for (int j = 0; j < NEXP; ++j) g[j] = q.eexp[e][j][ABOVE + L - 1];
+        }
+        V on = set(-1);
+        if constexpr (!ALL) {
+            alignas(32) int16_t m[L];
+            for (int k = 0; k < L; ++k) m[k] = out(k) ? 0 : -1;
+            on = load(m);
+        }
+        const D sixteen = dset(16);
+        const F2 inv = fset(1) / from_i32(dadd(len, D2{sixteen, sixteen}));
+        const auto gain = [&](V x, float mu) INLINE_L { return vand(on, packs(round(clamp(from_i16(sub(v8, x)) * (fset(mu) * inv), 32000.0f)))); };
+        const V g1 = gain(ex[1], 200000.0f), g2 = gain(ex[2], 600000.0f), g1l = zip_lo(g1, g1), g1h = zip_hi(g1, g1);
+        for (int j = 0; j < N / 2; ++j) {
+            store(q.w1[j][0], adds(load(q.w1[j][0]), mulhrs(shl<5>(dl[j]), g1l)));
+            store(q.w1[j][1], adds(load(q.w1[j][1]), mulhrs(shl<5>(dh[j]), g1h)));
+        }
+        for (int j = 0; j < N; ++j) q.w2[j] = std::max(-(32767 << 8), std::min(32767 << 8, q.w2[j] + (dsum(madd(d[j], g2)) >> 6)));
+        if (s % FIT_STEP == 0) {
+            auto& f = q.fit[s % TILE / FIT_STEP];
+            for (int j = 0; j < N; ++j) store(f[j], ALL ? d[j] : vand(on, d[j]));
+            store(f[N], vand(on, sub(v, w)));
+        }
+        if (s % TILE == TILE - 1 || s == steps - 1)
+            accumulate(q.fit, s % TILE / FIT_STEP + 1, N, R[CH].cov.data() + size_t(s / TILE + 1) * NCOV);
+    }
+
+    // Looks up the last value that came with the same earlier channels.
+    template <int CH, bool ALL>
+    BIG void remember(int s, int rows, V pred, uint8_t* tok, uint8_t* side) {
+        Channel& q = C[CH];
+        Pending& b = pend[CH];
+        alignas(32) uint16_t x[L], y[L];
+        store(x, load(C[0].v[s & (RING - 1)] + ABOVE));
+        store(y, CH == 1 ? shr<2>(add(pred, set(512))) : add(load(C[1].v[s & (RING - 1)] + ABOVE), set(256)));
+        alignas(32) uint32_t h[L];
+        for (int k = 0; k < L; ++k) h[k] = (uint32_t(x[k]) * 512u + y[k]) * 2654435761u;
+        for (int k = 0; k < L; ++k) {
+            const int px = s - SKEW * k;
+            if (!ALL && (px < 0 || px >= W || k >= rows)) continue;
+            uint32_t* e = &q.seen[h[k] >> (32 - SEEN_BITS)];
+            const uint32_t key = (h[k] >> 3) & 0xFFF8, old = *e;
+            const int trust = int(old & 7 & (0u - uint32_t((old & 0xFFF8) == key)));
+            const int dist = (int(int16_t(old >> 16)) - b.pred[k]) & -int(trust != 0);
+            b.seen[k] = e;
+            b.key[k] = uint16_t(key);
+            b.trust[k] = uint8_t(trust);
+            tok[k] = T.tok[std::abs(dist)];
+            side[k] = uint8_t((2 - int(dist < 0)) & -int(trust != 0));
+            b.seen_ctx[k] = uint16_t(CTX_SEEN + trust * 16 + tok[k]);
+        }
+    }
+
+    // Takes the found tokens off the states, then reads signs and low bits.
+    template <bool ALL>
+    BIG void decode(int s, int rows, const int32_t* tok, const int32_t* range, const int32_t* pneg, const int16_t* pred, int16_t* val, int16_t* size) {
+        constexpr int ONE = 1 << SBITS;
+        RansDec& R0 = *rd;
+#if defined(__AVX2__)
+        if constexpr (ALL) {
+            const auto ld = [](const void* p) INLINE_L { return _mm256_load_si256(static_cast<const __m256i*>(p)); };
+            for (int h = 0; h < 2 * 8; h += 8) {
+                const __m256i x = ld(R0.x + h), r = ld(range + h), st = _mm256_and_si256(r, _mm256_set1_epi32(0xFFFF)), f = _mm256_sub_epi32(_mm256_srli_epi32(r, 16), st);
+                const __m256i y = _mm256_add_epi32(_mm256_mullo_epi32(f, _mm256_srli_epi32(x, PBITS)), _mm256_sub_epi32(_mm256_and_si256(x, _mm256_set1_epi32(PTOT - 1)), st));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(R0.x + h), R0.refill(y, T));
+            }
+            alignas(16) static constexpr uint8_t EXTRA[16] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 5};
+            alignas(16) static constexpr uint8_t BASE[16] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 15, 19, 27, 43, 75, 139};
+            const auto pick = [](const uint8_t* t, __m256i i) INLINE_L {
+                return _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(t))), _mm256_or_si256(i, _mm256_set1_epi32(int(0x80808000))));
+            };
+            __m256i mag[2], neg[2];
+            int big = 0;
+            for (int h = 0; h < 2; ++h) {
+                const __m256i t = ld(tok + 8 * h), none = _mm256_cmpeq_epi32(t, _mm256_setzero_si256()), eb = pick(EXTRA, t);
+                __m256i y = ld(R0.x + L + 8 * h);
+                mag[h] = _mm256_add_epi32(pick(BASE, t), _mm256_andnot_si256(_mm256_sllv_epi32(_mm256_set1_epi32(-1), eb), y));
+                y = _mm256_srlv_epi32(y, eb);
+                // a zero residual has no sign: p = 0 leaves the state as it is
+                const __m256i p = _mm256_andnot_si256(none, ld(pneg + 8 * h)), slot = _mm256_and_si256(y, _mm256_set1_epi32(ONE - 1));
+                neg[h] = _mm256_cmpgt_epi32(p, slot);
+                const __m256i f = _mm256_blendv_epi8(_mm256_sub_epi32(_mm256_set1_epi32(ONE), p), p, neg[h]);
+                y = _mm256_add_epi32(_mm256_mullo_epi32(f, _mm256_srli_epi32(y, SBITS)), _mm256_sub_epi32(slot, _mm256_andnot_si256(neg[h], p)));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(R0.x + L + 8 * h), R0.refill(y, T));
+                big |= _mm256_movemask_epi8(_mm256_cmpeq_epi32(t, _mm256_set1_epi32(15)));
+            }
+            V m = _mm256_permute4x64_epi64(_mm256_packs_epi32(mag[0], mag[1]), 0xD8);
+            const V ng = _mm256_permute4x64_epi64(_mm256_packs_epi32(neg[0], neg[1]), 0xD8);
+            if (__builtin_expect(big != 0, 0)) {
+                store(size, m);
+                for (int k = 0; k < L; ++k)
+                    if (tok[k] == 15) size[k] = int16_t(size[k] + more(k));
+                m = load(size);
+            }
+            store(size, m);
+            store(val, vmax(set(-256), vmin(set(255), add(load(pred), sub(vxor(m, ng), ng))))); // damaged data must stay in range
             return;
         }
-        const int16_t* up = p.up + size_t(x) * 16;
-        const uint16_t* ens = p.ens + size_t(x) * 8;
-        int ps;
-#if defined(__AVX2__)
-        const __m128i eW = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ens - 8));
-        const __m128i e = _mm_add_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(up)), _mm_add_epi16(eW, eW));
-        // lanes of W: 8 W, 4 W, 8 W, 8 med, 8 W, 12 W - 4 WW
-        const __m128i vW = _mm_mullo_epi16(_mm_set1_epi16(int16_t(Wv)), _mm_setr_epi16(0, 8, 4, 8, 0, 8, 0, 12));
-        const __m128i vM = _mm_slli_epi64(_mm_cvtsi32_si128((8 * med) & 0xFFFF), 0);
-        z.vP = _mm_add_epi16(_mm_add_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(up + 8)), vW),
-                             _mm_unpacklo_epi64(_mm_setzero_si128(), _mm_insert_epi16(vM, -4 * WW, 3)));
-        const __m256 f = _mm256_add_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(e)), _mm256_set1_ps(1.0f));
-        const __m256 w = _mm256_div_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(f, f));
-        const __m256 n = _mm256_mul_ps(w, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(z.vP)));
-        ps = _mm_cvtss_si32(_mm_set_ss(hsum(n) / hsum(w)));
-#else
-        const int add[8] = {0, 8 * Wv, 4 * Wv, 8 * Wv, 8 * med, 8 * Wv, 0, 12 * Wv - 4 * WW};
-        float w[8], n[8];
-        for (int k = 0; k < 8; ++k) {
-            z.P[k] = int16_t(up[8 + k] + add[k]);
-            const float f = float(int(uint16_t(up[k])) + 2 * int(ens[k - 8])) + 1.0f;
-            w[k] = 1.0f / (f * f);
-            n[k] = w[k] * float(z.P[k]);
-        }
-        ps = int(std::lrintf(hsum8(n) / hsum8(w)));
 #endif
-        z.lo = 8 * std::min(mn, NE); z.hi = 8 * std::max(mx, NE);
-        z.ps = std::max(z.lo, std::min(z.hi, ps));
-
-        const int act = iabs(Wv - WW) + iabs(Wv - NW) + iabs(N - Wv) + p.aN[x];
-        z.ab = (act >= 10) + (act >= 28) + (act >= 68);
-    }
-
-    // Phase 2: adaptive filters on differences to W.
-    template <int CH>
-    INLINE void phase2(Tmp& z, const uint64_t* hs) {
-        Channel& H = C[CH];
-        const RowPtr& p = rp[CH];
-        const int x = z.x;
-        z.w1 = H.w1;
-        z.w2 = H.w2[z.ab];
-        const uint64_t own = (z.h & 0xFFFFFFFFFFFFULL) | uint64_t(uint16_t(p.r1[x + 2])) << 48;
-        // earlier channels: the sample at x in the top lane, the one before below it
-        const uint64_t hc1 = CH == 1 ? hs[0] : hs[1], hc0 = hs[0] << (CH == 2 ? 16 : 0);
-#if defined(__AVX2__)
-        auto q64 = [](const int16_t* a) { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(a)); };
-        const __m128i d0 = _mm_unpacklo_epi64(_mm_cvtsi64_si128(int64_t(own)), q64(p.r1 + x - 2));
-        const __m128i d1 = _mm_unpacklo_epi64(q64(p.r2 + x - 2), q64(p.r3 + x - 1));
-        const __m256i dA = _mm256_sub_epi16(_mm256_inserti128_si256(_mm256_castsi128_si256(d0), d1, 1), _mm256_set1_epi16(int16_t(z.Wv)));
-        __m128i dB = _mm_setzero_si128();
-        auto cross = [&](int c, uint64_t hc) {
-            const __m128i q = _mm_insert_epi16(q64(rp[c].r1 + x - 1), int(hc >> 48), 3);
-            return _mm_sub_epi16(q, _mm_set1_epi16(int16_t(hc >> 32)));
-        };
-        if constexpr (CH == 1) dB = _mm_move_epi64(cross(0, hc1));
-        if constexpr (CH == 2) dB = _mm_unpacklo_epi64(cross(1, hc1), cross(0, hc0));
-        auto dot = [&](const int16_t* w) {
-            const __m256i a = _mm256_madd_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(w)), dA);
-            __m128i b = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
-            if constexpr (CH > 0) b = _mm_add_epi32(b, _mm_madd_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w + 16)), dB));
-            return b;
-        };
-        const __m256i q = _mm256_madd_epi16(dA, dA);
-        __m128i n = _mm_add_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
-        if constexpr (CH > 0) n = _mm_add_epi32(n, _mm_madd_epi16(dB, dB));
-        // t = {n, dot 1, dot 2, 0}
-        const __m128i t = _mm_hadd_epi32(_mm_hadd_epi32(n, dot(z.w1)), FAST ? _mm_setzero_si128() : _mm_hadd_epi32(dot(z.w2), _mm_setzero_si128()));
-        z.ln = _mm_cvtsi128_si32(t);
-        const __m128i pq = _mm_add_epi32(_mm_srai_epi32(_mm_add_epi32(t, _mm_set1_epi32(512)), 10), _mm_set1_epi32(8 * z.Wv));
-        z.ex = _mm_insert_epi32(_mm_max_epi32(_mm_set1_epi32(-4096), _mm_min_epi32(_mm_set1_epi32(4088), pq)), z.ps, 0);
-        z.dA = dA; z.dB = dB;
-#else
-        for (int k = 0; k < 4; ++k) {
-            z.dx[k] = int16_t(int16_t(own >> (16 * k)) - z.Wv);
-            z.dx[4 + k] = int16_t(p.r1[x - 2 + k] - z.Wv);
-            z.dx[8 + k] = int16_t(p.r2[x - 2 + k] - z.Wv);
-            z.dx[12 + k] = int16_t(p.r3[x - 1 + k] - z.Wv);
-            z.dx[16 + k] = z.dx[20 + k] = 0;
+        const auto out = [&](int k) { const int x = s - SKEW * k; return !ALL && (x < 0 || x >= W || k >= rows); };
+        for (int k = 0; k < L; ++k) {
+            if (out(k)) continue;
+            uint32_t& x = R0.x[k];
+            const uint32_t st = uint32_t(range[k]) & 0xFFFF, f = (uint32_t(range[k]) >> 16) - st;
+            x = f * (x >> PBITS) + (x & uint32_t(PTOT - 1)) - st;
+            R0.refill(x);
         }
-        auto cross = [&](int c, uint64_t hc, int16_t* d) {
-            const int w = int16_t(hc >> 32);
-            for (int k = 0; k < 3; ++k) d[k] = int16_t(rp[c].r1[x - 1 + k] - w);
-            d[3] = int16_t(int16_t(hc >> 48) - w);
-        };
-        if constexpr (CH == 1) cross(0, hc1, z.dx + 16);
-        if constexpr (CH == 2) { cross(1, hc1, z.dx + 16); cross(0, hc0, z.dx + 20); }
-        int s1 = 0, s2 = 0;
-        z.ln = 0;
-        for (int k = 0; k < 24; ++k) {
-            s1 += int(z.w1[k]) * z.dx[k]; s2 += int(z.w2[k]) * z.dx[k]; z.ln += int(z.dx[k]) * z.dx[k];
+        bool neg[L]{};
+        for (int k = 0; k < L; ++k) {
+            if (out(k)) continue;
+            const int t = tok[k], eb = TOK_BITS[t];
+            uint32_t& y = R0.x[L + k];
+            size[k] = int16_t(TOK_BASE[t] + int(y & ((1u << eb) - 1)));
+            if (!t) continue;
+            y >>= eb;
+            const uint32_t slot = y & uint32_t(ONE - 1), p = uint32_t(pneg[k]);
+            neg[k] = slot < p;
+            y = neg[k] ? p * (y >> SBITS) + slot : (uint32_t(ONE) - p) * (y >> SBITS) + slot - p;
+            R0.refill(y);
         }
-        z.ex[0] = z.ps;
-        z.ex[1] = std::max(-4096, std::min(4088, 8 * z.Wv + ((s1 + 512) >> 10)));
-        z.ex[2] = std::max(-4096, std::min(4088, 8 * z.Wv + ((s2 + 512) >> 10)));
-        z.ex[3] = 0;
-#endif
-    }
-
-    // Phase 3: blend the experts by recent errors^-4, then the coding contexts.
-    template <int CH>
-    INLINE void phase3(Tmp& z) {
-        Channel& H = C[CH];
-        const RowPtr& p = rp[CH];
-        const int x = z.x;
-        const uint16_t* exN = p.exN + size_t(x) * 4;
-        const uint16_t* ex = p.ex + size_t(x) * 4;
-        const int32_t* be = H.be[z.ab];
-        int l0, l1, p8;
-#if defined(__AVX2__)
-        const __m128i eW = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ex - 4));
-        const __m128i l = _mm_cvtepu16_epi32(_mm_add_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(exN)), _mm_add_epi16(eW, eW)));
-        l0 = _mm_cvtsi128_si32(l); l1 = _mm_extract_epi32(l, 1);
-        const __m128i b = _mm_load_si128(reinterpret_cast<const __m128i*>(be));
-        const __m128i m = _mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(_mm_add_epi32(b, l), 3), b), _mm_set1_epi32(213));
-        __m128 g = _mm_mul_ps(_mm_cvtepi32_ps(m), _mm_set1_ps(0.001f));
-        g = _mm_mul_ps(g, g);
-        g = _mm_mul_ps(g, g);
-        const __m128 w = FAST ? _mm_blend_ps(_mm_shuffle_ps(g, g, _MM_SHUFFLE(0, 0, 0, 1)), _mm_setzero_ps(), 12)
-                              : _mm_mul_ps(_mm_shuffle_ps(g, g, _MM_SHUFFLE(3, 0, 0, 1)), _mm_shuffle_ps(g, g, _MM_SHUFFLE(3, 1, 2, 2)));
-
-        const __m128 n = _mm_mul_ps(w, _mm_cvtepi32_ps(z.ex));
-        auto sum3 = [](__m128 a) { return _mm_add_ss(_mm_add_ss(a, _mm_movehdup_ps(a)), _mm_movehl_ps(a, a)); };
-        p8 = _mm_cvtss_si32(_mm_div_ss(sum3(n), sum3(w)));
-#else
-        float g[3];
-        int le[3];
-        for (int k = 0; k < 3; ++k) {
-            le[k] = exN[k] + 2 * ex[k - 4];
-            const float f = float(be[k] * 7 + le[k] * 8 + 213) * 0.001f;
-            g[k] = (f * f) * (f * f);
-        }
-        l0 = le[0]; l1 = le[1];
-        const float w0 = FAST ? g[1] : g[1] * g[2], w1 = FAST ? g[0] : g[0] * g[2], w2 = FAST ? 0.0f : g[0] * g[1];
-        p8 = int(std::lrintf(((w0 * float(z.ex[0]) + w1 * float(z.ex[1])) + w2 * float(z.ex[2])) / ((w0 + w1) + w2)));
-#endif
-        if constexpr (CH == 0 && !FAST) p8 = std::max(z.lo - 128, std::min(z.hi + 128, p8));
-        z.pr = (p8 + 4) >> 3;
-        z.fr = p8 - 8 * z.pr + 4; // 0..7
-
-        int cr = 0;
-        if constexpr (CH == 1) cr = T.cr[rp[0].res[x]];
-        if constexpr (CH == 2) cr = T.cr[(rp[0].res[x] + 2 * rp[1].res[x] + 1) >> 1];
-        const int en = p.eN[x] + 4 * p.res[x - 1] + p.res[x - 2];
-        z.L0 = T.lvl[std::min(4095, (en * 24 + l1 * 7) >> 4)];
-        const int L1 = FAST ? 0 : T.lvl[std::min(4095, (l0 * 7) >> 3)];
-        z.trust = z.tc = z.cd = 0;
-        if constexpr (CH > 0 && uses<CH>(3)) {
-            const uint32_t k = uint32_t(uint16_t(rp[0].r0[x])) * 512u + (CH == 1 ? uint32_t((z.pr + 512) >> 2) : uint32_t(rp[1].r0[x] + 256));
-            const uint32_t hsh = k * 2654435761u;
-            z.sn = &H.seen[hsh >> (32 - SEEN_BITS)];
-            z.key = (hsh >> 3) & 0xFFF8;
-            const Seen s = *z.sn;
-            z.trust = int(s.key & 7 & mask_if((s.key & 0xFFF8u) == z.key));
-            z.cd = (s.v - z.pr) & int(mask_if(z.trust != 0));
-            z.tc = T.tok[iabs(z.cd)];
-        }
-        if constexpr (MATCH) {
-            find<CH>(z);
-            const Follow f = fol[CH];
-            const bool same = CH == 0 || rp[0].r0[x] == R.px[0][f.pos]; // channel 0 agrees here
-            const int n = std::min(run[CH], f.run + 1);
-            if (f.pos && same && (n >= 2 || z.trust < 3)) {
-                z.trust = 8 + (n < 4 ? n : n < 8 ? 4 : n < 16 ? 5 : n < 32 ? 6 : 7);
-                z.cd = R.px[CH][f.pos] - z.pr;
-                z.tc = T.tok[iabs(z.cd)];
-            }
-        }
-        const int ci[NM] = {CTX_ENERGY + z.L0 * 8 + cr, CTX_ENS + L1 * 8 + cr, CTX_GRAD + z.cc, CTX_SEEN + z.trust * 16 + z.tc};
-        for (int k = 0; k < NM; ++k) { z.cdf[k] = H.cdf[ci[k]]; z.cnt[k] = &H.cnt[ci[k]]; }
-        z.mw = H.mw[z.trust < 8 ? std::min(3, (z.trust + 1) >> 1) : z.trust >> 1][z.L0 >> 1];
-    }
-
-    // Match: moves on to the position for sample z.x of channel CH.
-    template <int CH>
-    INLINE void find(const Tmp& z) {
-        if constexpr (CH == 0) {
-            // channels 1 and 2 are one and two samples behind
-            fol[2] = fol[1]; fol[1] = fol[0];
-            const int x = z.x;
-            const size_t S = R.S;
-            uint64_t a, b;
-            std::memcpy(&a, rp[0].r1 + x - 1, 8);
-            b = uint64_t(uint16_t(rp[1].r1[x])) | uint64_t(uint16_t(rp[2].r1[x])) << 16 | (z.h >> 32) << 32;
-            const uint64_t k = (((a << 16) * 0x9E3779B97F4A7C15ULL) ^ (b + uint64_t(uint16_t(rp[0].r2[x])) * 0x10001)) * 0xD6E8FEB86659FD93ULL;
-            uint32_t& e = last[size_t((k ^ (k >> 29)) * 0x9E3779B97F4A7C15ULL >> last_shift)];
-            Follow& f = fol[0];
-            if (f.pos) ++f.pos;
-            if (f.pos && (f.pos % S == PAD + size_t(R.W) || run[0] == 0)) f.pos = 0;
-            if (!f.pos && e) { f.pos = e; run[0] = run[1] = run[2] = 1; }
-            f.run = run[0];
-            e = uint32_t(size_t(rp[0].r0 - R.px[0].data()) + size_t(x));
+        for (int k = 0; k < L; ++k) {
+            if (out(k)) continue;
+            if (tok[k] == 15) size[k] = int16_t(size[k] + more(k));
+            val[k] = int16_t(std::max(-256, std::min(255, pred[k] + (neg[k] ? -size[k] : size[k]))));
         }
     }
-    template <int CH>
-    INLINE void follow(const Tmp& z) {
-        const uint32_t q = fol[CH].pos;
-        run[CH] = q && R.px[CH][q] == z.v ? std::min(run[CH] + 1, 255) : 0;
-    }
-
-    // Phase 4: the token.
-    template <int CH>
-    INLINE void phase4(Tmp& z) {
-        alignas(32) uint16_t mix[16];
-#if defined(__AVX2__)
-        const __m128i wi = _mm_cvttps_epi32(_mm_mul_ps(_mm_load_ps(z.mw), _mm_set1_ps(65000.0f)));
-        auto term = [&](int k, __m128i w) INLINE_L {
-            return _mm256_mulhi_epu16(_mm256_load_si256(reinterpret_cast<const __m256i*>(z.cdf[k])), _mm256_broadcastw_epi16(w));
-        };
-        __m256i a = _mm256_add_epi16(term(0, wi), term(2, _mm_unpackhi_epi64(wi, wi)));
-        if constexpr (uses<CH>(1)) a = _mm256_add_epi16(a, term(1, _mm_srli_si128(wi, 4)));
-        if constexpr (uses<CH>(3)) a = _mm256_add_epi16(a, term(3, _mm_srli_si128(wi, 12)));
-        a = _mm256_srli_epi16(a, 1);
-        a = _mm256_add_epi16(a, _mm256_setr_epi16(0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(mix), a);
-#else
-        uint32_t w16[NM];
-        for (int k = 0; k < NM; ++k) w16[k] = uint32_t(int(z.mw[k] * 65000.0f)); // 0 for unused tables
-        for (int k = 0; k < 16; ++k) {
-            uint32_t a = 0;
-            for (int i = 0; i < NM; ++i) a += (uint32_t(z.cdf[i][k]) * w16[i]) >> 16;
-            mix[k] = uint16_t((a >> 1) + 4u * uint32_t(k));
-        }
-#endif
-        if constexpr (ENC) z.t = T.tok[iabs(z.v - z.pr)];
-        else {
-            const uint32_t slot = D->a[CH] & (PTOT - 1);
-#if defined(__AVX2__)
-            const uint32_t gt = uint32_t(_mm256_movemask_epi8(_mm256_cmpgt_epi16(a, _mm256_set1_epi16(int16_t(slot)))));
-            z.t = (__builtin_popcount(~gt) >> 1) - 1;
-#else
-            int t = 15;
-            while (mix[t] > slot) --t;
-            z.t = t;
-#endif
-        }
-        const uint32_t st = mix[z.t], fq = (uint32_t(mix[(z.t + 1) & 15]) - st) & (PTOT - 1); // the end of token 15 wraps to 0
-        if constexpr (ENC) E->put(CH, st, fq, PBITS);
-        else {
-            uint32_t s = D->a[CH];
-            s = fq * (s >> PBITS) + (s & (PTOT - 1)) - st;
-            D->renorm(s);
-            D->a[CH] = s;
-        }
-    }
-
-    // Phase 5: sign (none for a zero residual) and low bits.
-    template <int CH>
-    INLINE void phase5(Tmp& z) {
-        constexpr uint32_t ONE = 1u << SBITS;
-        const int t = z.t, eb = TOK_BITS[t];
-        const int cs = (2 - int(z.cd < 0) + 2 * int(z.trust >= 8)) & int(mask_if((z.trust != 0) & (z.tc == t)));
-        SignCtx& sc = C[CH].sg[cs * LV * 32 + (z.L0 * 16 + z.fr * 2 + int(z.flip)) * 2 + int(t == 1)];
-        const uint32_t nz = mask_if(t != 0);
-        const uint32_t pn = std::max(20u, std::min(ONE - 20u, uint32_t(sc.p) >> (16 - SBITS))) & nz; // P(negative)
-        uint32_t neg; // all ones for a negative residual
-        int m;
-        if constexpr (ENC) {
-            const int r = z.v - z.pr;
-            m = iabs(r);
-            neg = mask_if(r < 0);
-            const uint32_t raw = uint32_t(m - TOK_BASE[t]);
-            if (t) E->put(3 + CH, neg ? 0 : pn, neg ? pn : ONE - pn, SBITS, eb, raw & ((1u << eb) - 1));
-            if (t == 15) E->put(3 + CH, raw >> 5, 1, 5);
-        } else {
-            uint32_t b = D->b[CH];
-            m = TOK_BASE[t] + int(b & ((1u << eb) - 1));
-            b >>= eb;
-            const uint32_t slot = b & (ONE - 1);
-            neg = mask_if(slot < pn);
-            b = ((pn & neg) | ((ONE - pn) & ~neg)) * (b >> SBITS) + slot - (pn & ~neg); // unchanged if pn = 0
-            D->renorm(b);
-            if (__builtin_expect(t == 15, 0)) {
-                m += int(b & 31) << 5;
-                b >>= 5;
-                D->renorm(b);
-            }
-            D->b[CH] = b;
-            z.v = std::max(-256, std::min(255, z.pr + ((m ^ int(neg)) - int(neg)))); // damaged data must stay in range
-        }
-        const uint32_t rt = T.srate[sc.n] & nz;
-        const int tg = int(neg & 65535);
-        sc.p = uint16_t(int(sc.p) + (((tg - int(sc.p)) * int(rt)) >> 16));
-        sc.n = uint8_t(sc.n + int((sc.n < 255) & (t != 0)));
-
-        if constexpr (CH > 0 && uses<CH>(3)) {
-            const int n = 1 + (std::min(6, z.trust) & int(mask_if(z.sn->v == z.v)));
-            z.sn->key = uint16_t(z.key | uint32_t(n));
-            if ((z.trust < 3) | (z.sn->v == z.v)) z.sn->v = int16_t(z.v);
-        }
-        if constexpr (MATCH) follow<CH>(z);
-        rp[CH].res[z.x] = uint16_t(m);
-        rp[CH].r0[z.x] = int16_t(z.v);
-        hist[CH] = (z.h >> 16) | uint64_t(uint16_t(z.v)) << 48;
-    }
-
-    // Phase 6: update the token tables and mixing weights.
-    template <int CH>
-    INLINE void phase6(Tmp& z) {
-        const int t = z.t, t1 = (t + 1) & 15;
-        constexpr float ETA = 0.02f, EPS = 0.01f, FL = ETA * EPS / float(count<CH>());
-        float* mw = z.mw;
-        auto pi = [&](int k) { return uses<CH>(k) ? int(uint16_t(z.cdf[k][t1] - z.cdf[k][t])) : 0; };
-#if defined(__AVX2__)
-        const __m128 wf = _mm_load_ps(mw);
-        const __m128 q = _mm_mul_ps(wf, _mm_cvtepi32_ps(_mm_setr_epi32(pi(0), pi(1), pi(2), pi(3))));
-        __m128 qs = _mm_add_ps(q, _mm_movehl_ps(q, q));
-        qs = _mm_add_ss(qs, _mm_movehdup_ps(qs));
-        const float s = ETA * (1.0f - EPS) / (_mm_cvtss_f32(qs) + 0.01f);
-        _mm_store_ps(mw, _mm_add_ps(_mm_add_ps(_mm_mul_ps(wf, _mm_set1_ps(1.0f - ETA)), _mm_mul_ps(q, _mm_set1_ps(s))), _mm_setr_ps(FL, uses<CH>(1) ? FL : 0.0f, FL, uses<CH>(3) ? FL : 0.0f)));
-        const __m256i mk = _mm256_load_si256(reinterpret_cast<const __m256i*>(T.mask[t]));
-        const __m256i nm = _mm256_xor_si256(mk, _mm256_set1_epi16(-1));
-        for (int k = 0; k < NM; ++k) {
-            if (!uses<CH>(k)) continue;
-            __m256i* cp = reinterpret_cast<__m256i*>(z.cdf[k]);
-            const int n = *z.cnt[k];
-            const __m256i c = _mm256_load_si256(cp);
-            const __m256i d = _mm256_mulhi_epu16(_mm256_xor_si256(c, mk), _mm256_set1_epi16(int16_t(T.rate[MATCH][n])));
-            _mm256_store_si256(cp, _mm256_add_epi16(c, _mm256_sub_epi16(_mm256_xor_si256(d, nm), nm)));
-            *z.cnt[k] = uint8_t(n + (n < 255));
-        }
-#else
-        float q[4]{};
-        for (int k = 0; k < NM; ++k) q[k] = mw[k] * float(pi(k));
-        const float s = ETA * (1.0f - EPS) / (((q[0] + q[2]) + (q[1] + q[3])) + 0.01f);
-        for (int k = 0; k < NM; ++k) mw[k] = (mw[k] * (1.0f - ETA) + q[k] * s) + (uses<CH>(k) ? FL : 0.0f);
-        for (int k = 0; k < NM; ++k) {
-            if (!uses<CH>(k)) continue;
-            uint16_t* c = z.cdf[k];
-            const int n = *z.cnt[k];
-            const uint32_t rt = T.rate[MATCH][n];
-            for (int j = 0; j < 16; ++j) {
-                if (j > t) c[j] = uint16_t(c[j] + (((65535u - c[j]) * rt) >> 16));
-                else c[j] = uint16_t(c[j] - ((uint32_t(c[j]) * rt) >> 16));
-            }
-            *z.cnt[k] = uint8_t(n + (n < 255));
-        }
-#endif
-    }
-
-    // Phase 7: update the predictors.
-    template <int CH>
-    INLINE void phase7(Tmp& z) {
-        Channel& H = C[CH];
-        const RowPtr& p = rp[CH];
-        const int v8 = 8 * z.v;
-        const float nrm = 80000.0f / float(z.ln + 16);
-        uint16_t* ens = p.ens + size_t(z.x) * 8;
-        uint16_t* ex = p.ex + size_t(z.x) * 4;
-        int32_t* be = H.be[z.ab];
-#if defined(__AVX2__)
-        if constexpr (!FAST) _mm_storeu_si128(reinterpret_cast<__m128i*>(ens), _mm_abs_epi16(_mm_sub_epi16(_mm_set1_epi16(int16_t(v8)), z.vP)));
-        const __m128i e = _mm_sub_epi32(_mm_set1_epi32(v8), z.ex), ea = _mm_abs_epi32(e);
-        _mm_storel_epi64(reinterpret_cast<__m128i*>(ex), _mm_packus_epi32(ea, ea));
-        const __m128i b = _mm_load_si128(reinterpret_cast<const __m128i*>(be));
-        _mm_store_si128(reinterpret_cast<__m128i*>(be), _mm_add_epi32(b, _mm_srai_epi32(_mm_sub_epi32(_mm_slli_epi32(ea, 4), b), 5)));
-        const __m128 gf = _mm_max_ps(_mm_set1_ps(-32000.0f), _mm_min_ps(_mm_set1_ps(32000.0f), _mm_mul_ps(_mm_cvtepi32_ps(e), _mm_set1_ps(nrm))));
-        const __m128i g = _mm_cvtps_epi32(gf);
-        const __m256i sA = _mm256_slli_epi16(z.dA, 5);
-        const __m128i sB = _mm_slli_epi16(z.dB, 5);
-        auto upd = [&](int16_t* w, __m256i s) {
-            __m256i* a = reinterpret_cast<__m256i*>(w);
-            _mm256_store_si256(a, _mm256_adds_epi16(_mm256_load_si256(a), _mm256_mulhrs_epi16(sA, s)));
-            if constexpr (CH > 0) {
-                __m128i* b8 = reinterpret_cast<__m128i*>(w + 16);
-                _mm_store_si128(b8, _mm_adds_epi16(_mm_load_si128(b8), _mm_mulhrs_epi16(sB, _mm256_castsi256_si128(s))));
-            }
-        };
-        upd(z.w1, _mm256_broadcastw_epi16(_mm_srli_si128(g, 4)));
-        if constexpr (!FAST) upd(z.w2, _mm256_broadcastw_epi16(_mm_srai_epi32(_mm_unpackhi_epi64(g, g), 1)));
-#else
-        for (int k = 0; !FAST && k < 8; ++k) ens[k] = uint16_t(iabs(int16_t(v8 - z.P[k])));
-        int g[4];
-        for (int k = 0; k < 4; ++k) {
-            const int e = v8 - z.ex[k];
-            ex[k] = uint16_t(iabs(e));
-            be[k] += (iabs(e) * 16 - be[k]) >> 5;
-            g[k] = int(std::lrintf(std::max(-32000.0f, std::min(32000.0f, float(e) * nrm))));
-        }
-        auto upd = [&](int16_t* w, int s) {
-            for (int k = 0; k < 24; ++k) {
-                const int d = (((int(int16_t(z.dx[k] * 32)) * s) >> 14) + 1) >> 1;
-                w[k] = int16_t(std::max(-32768, std::min(32767, int(w[k]) + d)));
-            }
-        };
-        upd(z.w1, g[1]);
-        if constexpr (!FAST) upd(z.w2, g[2] >> 1);
-#endif
-    }
-
-    // One step of the pixel loop. ALL: the three channels are inside the row.
-    template <bool ALL>
-    INLINE void step(int i, int W) {
-        const bool on0 = ALL || i + 2 < W, on1 = ALL || (i >= -1 && i + 1 < W), on2 = ALL || i >= 0;
-        const uint64_t hs[2] = {hist[0], hist[1]};
-        Tmp a, b, c;
-        if constexpr (!ALL) a = b = c = Tmp{};
-        if constexpr (ENC) {
-            if (on0) a.v = rp[0].r0[i + 2];
-            if (on1) b.v = rp[1].r0[i + 1];
-            if (on2) c.v = rp[2].r0[i];
-        }
-        if (on0) phase1<0>(a, i + 2);
-        if (on1) phase1<1>(b, i + 1);
-        if (on2) phase1<2>(c, i);
-        if (on0) phase2<0>(a, hs);
-        if (on1) phase2<1>(b, hs);
-        if (on2) phase2<2>(c, hs);
-        if (on0) phase3<0>(a);
-        if (on1) phase3<1>(b);
-        if (on2) phase3<2>(c);
-        if (on0) phase4<0>(a);
-        if (on1) phase4<1>(b);
-        if (on2) phase4<2>(c);
-        if (on0) phase5<0>(a);
-        if (on1) phase5<1>(b);
-        if (on2) phase5<2>(c);
-        if (on0) phase6<0>(a);
-        if (on1) phase6<1>(b);
-        if (on2) phase6<2>(c);
-        if (on0) phase7<0>(a);
-        if (on1) phase7<1>(b);
-        if (on2) phase7<2>(c);
-        if constexpr (!ALL) if (!on0) hist[0] >>= 16; // keep channel 0 aligned with i after its row has ended
-    }
-    void row(int W) {
-        int i = -2;
-        for (; i < 0; ++i) step<false>(i, W);
-        for (; i + 2 < W; ++i) step<true>(i, W);
-        for (; i < W; ++i) step<false>(i, W);
+    int more(int k) { // the upper bits of a large residual
+        uint32_t& y = rd->x[L + k];
+        const int a = int(y & 31) << 5;
+        y >>= 5;
+        rd->refill(y);
+        return a;
     }
 };
 
-int rows_per_block(int W) { return std::max(1, BLOCK_SAMPLES / (3 * W)); }
+int groups_per_block(int W) { return std::max(1, BLOCK_SAMPLES / (3 * W * L)); }
 
-template <Kind K>
-std::vector<uint8_t> enc_rows(const uint8_t* rgb, int W, int y0, int y1, const Mode& md) {
-    RansEnc E;
-    Stripe<true, K> S(W, y1 - y0);
-    S.E = &E;
-    const int H = y1 - y0, rb = rows_per_block(W);
-    E.ops.reserve(size_t(std::min(rb, H)) * W * 9);
-    for (int y = 0; y < H; ++y) {
-        const uint8_t* q = rgb + size_t(y0 + y) * W * 3;
-        S.begin_row(y);
-        for (int x = 0; x < W; ++x, q += 3) {
-            int16_t c[3];
-            fwd_rct(md.rct, q[0], q[1], q[2], c);
-            for (int k = 0; k < 3; ++k) S.rp[k].r0[x] = c[k];
-        }
-        S.row(W);
-        S.end_row(y);
-        if ((y + 1) % rb == 0 || y + 1 == H) E.flush();
+void put_varint(std::vector<uint8_t>& o, uint32_t v) {
+    for (; v > 127; v >>= 7) o.push_back(uint8_t(v | 128));
+    o.push_back(uint8_t(v));
+}
+bool get_varint(const uint8_t*& p, const uint8_t* end, uint32_t& v) {
+    v = 0;
+    for (int s = 0; s < 32; s += 7) {
+        if (p == end) return false;
+        v |= uint32_t(*p & 127) << s;
+        if (!(*p++ & 128)) return true;
     }
-    return std::move(E.out);
+    return false;
 }
 
-template <Kind K>
-bool dec_rows(const uint8_t* buf, size_t len, uint8_t* rgb, int W, int y0, int y1, const Mode& md) {
-    RansDec D(buf, len);
-    Stripe<false, K> S(W, y1 - y0);
-    S.D = &D;
-    const int H = y1 - y0, rb = rows_per_block(W);
-    for (int y = 0; y < H; ++y) {
-        D.reserve(size_t(W) * 18 + 64); // up to three 16-bit words per sample
-        if (y % rb == 0) D.start();
-        uint8_t* q = rgb + size_t(y0 + y) * W * 3;
-        S.begin_row(y);
-        S.row(W);
-        const int16_t *a = S.rp[0].r0, *b = S.rp[1].r0, *d = S.rp[2].r0;
-        int bad = 0;
-        for (int x = 0; x < W; ++x, q += 3) {
-            int r, g, l;
-            inv_rct(md.rct, a[x], b[x], d[x], r, g, l);
-            bad |= r | g | l;
-            q[0] = uint8_t(r); q[1] = uint8_t(g); q[2] = uint8_t(l);
+struct Except { uint32_t gap; uint8_t rgb[3]; }; // gap: pixels since the one before
+
+template <bool SEEN>
+std::vector<uint8_t> enc_rows(const uint8_t* rgb, int W, int y0, int y1, int rct) {
+    RansEnc E;
+    Stripe<true, SEEN> S(W);
+    S.re = &E;
+    const int H = y1 - y0, gb = groups_per_block(W);
+    E.ops.reserve(size_t(std::min(gb * L, H)) * size_t(W) * 6);
+    std::vector<Except> list;
+    std::vector<int16_t> up(rct == RCT_JPEG ? size_t(W) * 3 : 0);
+    uint32_t last = 0;
+    for (int y = 0; y < H; y += L) {
+        const int rows = std::min(L, H - y);
+        for (int k = 0; k < rows; ++k) {
+            const uint8_t* q = rgb + size_t(y0 + y + k) * size_t(W) * 3;
+            int16_t* o[3] = {S.sample(0, k), S.sample(1, k), S.sample(2, k)};
+            int16_t c[3], left[3] = {128, 0, 0};
+            for (int x = 0; x < W; ++x, q += 3) {
+                if (rct == RCT_JPEG) {
+                    int16_t* a = up.data() + size_t(x) * 3;
+                    const int16_t p[3] = {left[0], int16_t((left[1] + a[1]) >> 1), int16_t((left[2] + a[2]) >> 1)};
+                    if (!rgb_to_jpeg(q[0], q[1], q[2], p, c)) {
+                        const uint32_t pos = uint32_t(y + k) * uint32_t(W) + uint32_t(x);
+                        list.push_back({pos - last, {q[0], q[1], q[2]}});
+                        last = pos;
+                    }
+                    std::copy(c, c + 3, left);
+                    std::copy(c, c + 3, a);
+                } else {
+                    fwd_rct(rct, q[0], q[1], q[2], c);
+                }
+                for (int j = 0; j < 3; ++j) o[j][size_t(x) * L] = c[j];
+            }
         }
-        if ((bad & ~255) || D.overrun()) return false;
-        S.end_row(y);
-        if (((y + 1) % rb == 0 || y + 1 == H) && !D.ends_clean()) return false;
+        S.group(rows);
+        if ((y / L + 1) % gb == 0 || y + L >= H) E.flush();
     }
-    return D.all_read();
+    if (rct != RCT_JPEG) return std::move(E.out);
+    std::vector<uint8_t> out;
+    put_varint(out, uint32_t(list.size()));
+    for (const Except& e : list) {
+        put_varint(out, e.gap);
+        out.insert(out.end(), e.rgb, e.rgb + 3);
+    }
+    out.insert(out.end(), E.out.begin(), E.out.end());
+    return out;
+}
+
+template <bool SEEN>
+bool dec_rows(const uint8_t* buf, size_t len, uint8_t* rgb, int W, int y0, int y1, int rct) {
+    const int H = y1 - y0, gb = groups_per_block(W);
+    const uint8_t *p = buf, *const end = buf + len;
+    const uint8_t* list = nullptr;
+    uint32_t count = 0;
+    if (rct == RCT_JPEG) { // check the list, use it at the end
+        if (!get_varint(p, end, count)) return false;
+        list = p;
+        uint64_t pos = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t gap;
+            if (!get_varint(p, end, gap) || end - p < 3) return false;
+            p += 3;
+            pos += gap;
+            if (pos >= uint64_t(H) * uint64_t(W)) return false;
+        }
+    }
+    RansDec D(p, size_t(end - p));
+    Stripe<false, SEEN> S(W);
+    S.rd = &D;
+    for (int y = 0; y < H; y += L) {
+        const int rows = std::min(L, H - y);
+        D.reserve(size_t(W + SKEW * L) * 3 * 3 * L * 2 + 256); // up to three 16-bit words per sample
+        if (y / L % gb == 0) D.start();
+        S.group(rows);
+        if (D.overrun()) return false;
+        if (((y / L + 1) % gb == 0 || y + L >= H) && !D.ends_clean()) return false;
+        int bad = 0;
+        for (int k = 0; k < rows; ++k) {
+            uint8_t* q = rgb + size_t(y0 + y + k) * size_t(W) * 3;
+            const int16_t *a = S.sample(0, k), *b = S.sample(1, k), *d = S.sample(2, k);
+            if (rct == RCT_JPEG) {
+                for (int x = 0; x < W; ++x, q += 3) {
+                    int r, g, l;
+                    jpeg_to_rgb(a[size_t(x) * L], b[size_t(x) * L], d[size_t(x) * L], r, g, l);
+                    q[0] = uint8_t(r); q[1] = uint8_t(g); q[2] = uint8_t(l);
+                }
+            } else {
+                for (int x = 0; x < W; ++x, q += 3) {
+                    int r, g, l;
+                    inv_rct(rct, a[size_t(x) * L], b[size_t(x) * L], d[size_t(x) * L], r, g, l);
+                    bad |= r | g | l;
+                    q[0] = uint8_t(r); q[1] = uint8_t(g); q[2] = uint8_t(l);
+                }
+            }
+        }
+        if (bad & ~255) return false;
+    }
+    if (!D.all_read()) return false;
+    uint8_t* q = rgb + size_t(y0) * size_t(W) * 3;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t gap = 0;
+        get_varint(list, end, gap);
+        q += size_t(gap) * 3;
+        std::copy(list, list + 3, q);
+        list += 3;
+    }
+    return true;
 }
 
 } // namespace
 
 std::vector<uint8_t> enc_stripe(const uint8_t* rgb, int W, int y0, int y1, const Mode& m) {
-    switch (m.kind) {
-        case Kind::Fast: return enc_rows<Kind::Fast>(rgb, W, y0, y1, m);
-        case Kind::Match: return enc_rows<Kind::Match>(rgb, W, y0, y1, m);
-        default: return enc_rows<Kind::Full>(rgb, W, y0, y1, m);
-    }
+    return m.memory ? enc_rows<true>(rgb, W, y0, y1, m.rct) : enc_rows<false>(rgb, W, y0, y1, m.rct);
 }
 
 bool dec_stripe(const uint8_t* buf, size_t len, uint8_t* rgb, int W, int y0, int y1, const Mode& m) {
-    switch (m.kind) {
-        case Kind::Fast: return dec_rows<Kind::Fast>(buf, len, rgb, W, y0, y1, m);
-        case Kind::Match: return dec_rows<Kind::Match>(buf, len, rgb, W, y0, y1, m);
-        default: return dec_rows<Kind::Full>(buf, len, rgb, W, y0, y1, m);
-    }
+    return m.memory ? dec_rows<true>(buf, len, rgb, W, y0, y1, m.rct) : dec_rows<false>(buf, len, rgb, W, y0, y1, m.rct);
 }
 
 } // namespace codec_ll::photo

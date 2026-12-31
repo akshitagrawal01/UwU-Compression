@@ -17,6 +17,10 @@ std::vector<uint8_t> unpack_jpeg(const uint8_t* blob, size_t len);
 // The decoders fill `out` and allocate out.pixels with malloc. out.struct_size must be set.
 void info(const uint8_t* blob, size_t len, uwu_image& out);
 void decode(const uint8_t* blob, size_t len, int frame, uint64_t max_pixels, uint32_t flags, uwu_image& out);
+// Parts of a picture that can be decoded apart from each other, for callers with their own workers. parts() checks
+// the whole file; 1 = use decode(). decode_part() gives a band of full rows that starts at row y.
+int parts(const uint8_t* blob, size_t len, uint64_t max_pixels, uint32_t flags, uwu_image& out);
+void decode_part(const uint8_t* blob, size_t len, int part, uint32_t flags, uwu_image& out, int& y);
 void decode_region(const uint8_t* blob, size_t len, int x, int y, int w, int h, uint64_t max_pixels,
                    uint32_t flags, uwu_image& out);
 void decode_preview(const uint8_t* blob, size_t len, uint32_t flags, uwu_image& out);

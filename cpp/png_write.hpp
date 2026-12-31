@@ -1,6 +1,7 @@
 #pragma once
 // PNG pixel data for the command line tool. The rows are cut into strips of a fixed size; each strip is filtered and
 // compressed on its own and becomes one IDAT chunk, so all CPU cores can work and the file does not depend on their number.
+#include "codec_crc.hpp"
 #include "codec_thread.hpp"
 
 #include <algorithm>
@@ -20,25 +21,7 @@ using Bytes = std::vector<uint8_t>;
 // ---------------------------------------------------------------------------------------------------
 // Checksums
 
-inline uint32_t crc32(const uint8_t* p, size_t n) {
-    static const auto T = [] {
-        std::array<std::array<uint32_t, 256>, 8> t{};
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (c & 1 ? 0xEDB88320u : 0);
-            t[0][i] = c;
-        }
-        for (size_t s = 1; s < 8; ++s) for (size_t i = 0; i < 256; ++i) t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 255];
-        return t;
-    }();
-    uint32_t c = 0xFFFFFFFFu;
-    for (; n >= 8; n -= 8, p += 8) {
-        c ^= uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
-        c = T[7][c & 255] ^ T[6][(c >> 8) & 255] ^ T[5][(c >> 16) & 255] ^ T[4][c >> 24] ^ T[3][p[4]] ^ T[2][p[5]] ^ T[1][p[6]] ^ T[0][p[7]];
-    }
-    for (; n; --n, ++p) c = (c >> 8) ^ T[0][(c ^ *p) & 255];
-    return ~c;
-}
+using codec_crc::crc32;
 
 constexpr uint32_t ADLER_MOD = 65521;
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
+import { Worker as NodeWorker } from 'node:worker_threads';
 import { inflateSync } from 'node:zlib';
 import { decode, decodeFrames, decodeToBlob, isUwu } from './index.js';
 import { encode } from './encode.js';
@@ -68,6 +69,47 @@ test('lossless round trip with and without transparency', async () => {
     const back = await decode(file);
     assert.deepEqual([back.width, back.height], [83, 61]);
     assert.deepEqual(back.data, image.data);
+  }
+});
+
+test('large lossless pictures are decoded by workers', async () => {
+  const width = 1500, height = 1200;
+  const image = { width, height, data: new Uint8ClampedArray(width * height * 4) };
+  for (let i = 0, r = 1; i < image.data.length; i++) {
+    r = (r * 48271) % 2147483647;
+    image.data[i] = i % 4 === 3 ? 255 : ((i >> 6) & 127) + (r & 31);
+  }
+  const file = await encode(image, { lossless: true });
+  const expected = (await decode(file)).data; // Node.js has no Worker of its own
+  assert.deepEqual(expected, image.data);
+  let answers = 0;
+  // The Worker of browsers, as far as index.js needs it.
+  globalThis.Worker = class {
+    constructor(url) {
+      this.worker = new NodeWorker(`
+        const { parentPort } = require('node:worker_threads');
+        globalThis.self = globalThis;
+        globalThis.postMessage = (data, list) => parentPort.postMessage(data, list);
+        const loaded = import(${JSON.stringify(String(url))});
+        parentPort.on('message', (data) => loaded.then(() => globalThis.onmessage({ data })));`, { eval: true });
+      this.worker.on('message', (data) => { answers += data.rows ? 1 : 0; this.onmessage({ data }); });
+      this.worker.on('error', (err) => this.onerror(err));
+    }
+    postMessage(data) { this.worker.postMessage(data); }
+    terminate() { this.worker.terminate(); }
+  };
+  try {
+    const [one, two] = await Promise.all([decode(file), decode(file)]);
+    assert.ok(answers >= 4, `${answers} parts`);
+    assert.deepEqual(one.data, image.data);
+    assert.deepEqual(two.data, image.data);
+    const damaged = file.slice();
+    damaged[file.length >> 1] ^= 1;
+    await assert.rejects(decode(damaged), /checksum/);
+    globalThis.Worker = class { constructor() { throw new Error('Not allowed'); } };
+    assert.deepEqual((await decode(file)).data, image.data);
+  } finally {
+    delete globalThis.Worker;
   }
 });
 

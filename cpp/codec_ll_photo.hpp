@@ -6,18 +6,9 @@
 
 namespace codec_ll::photo {
 
-constexpr int NUM_RCT = 11;
-
-enum class Kind : uint8_t {
-    Full,  // best compression
-    Fast,  // fewer predictors and tables
-    Match, // Full plus a search for repeated areas, for screenshots
-};
-constexpr uint64_t MAX_MATCH_PIXELS = uint64_t(1) << 25; // Match keeps all rows in memory
-
 struct Mode {
-    Kind kind = Kind::Full;
-    int rct = 1; // 0..NUM_RCT-1
+    int rct = 1;         // colour transform, 0..NUM_RCT-1
+    bool memory = true;  // remember the colours that came with a colour (helps drawings and processed photos)
 };
 
 // Codes rows y0..y1 of a tightly packed RGB image.

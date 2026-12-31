@@ -139,6 +139,13 @@ UWU_API int uwu_decode_any_c(const uint8_t* blob, size_t len, int frame, uint64_
                              uint32_t decode_flags, uwu_image* out);
 UWU_API int uwu_decode_region_c(const uint8_t* blob, size_t len, int x, int y, int w, int h,
                                 uint64_t max_pixels, uint32_t decode_flags, uwu_image* out);
+// For programs with their own workers: the number of parts of a picture that can be decoded apart from each other.
+// 1 = use uwu_decode_any_c. Checks the whole file and fills *out like uwu_info_any_c.
+UWU_API int uwu_part_count_c(const uint8_t* blob, size_t len, uint64_t max_pixels, uint32_t decode_flags,
+                             int* out_parts, uwu_image* out);
+// Part 0 to parts - 1 of a file that uwu_part_count_c has accepted: full rows, the first one is row *out_y.
+UWU_API int uwu_decode_part_c(const uint8_t* blob, size_t len, int part, uint32_t decode_flags, int* out_y,
+                              uwu_image* out);
 UWU_API int uwu_decode_preview_c(const uint8_t* blob, size_t len, uint32_t decode_flags, uwu_image* out);
 UWU_API int uwu_anim_open_c(const uint8_t* blob, size_t len, uint64_t max_pixels, uint32_t decode_flags,
                             void** out_handle, uwu_image* out_info);

@@ -1,5 +1,7 @@
 #include "codec_box.hpp"
 
+#include "codec_crc.hpp"
+
 #include <cstring>
 #include <map>
 
@@ -18,6 +20,11 @@ inline bool is_capital(char c) { return c >= 'A' && c <= 'Z'; }
 
 void check_name(const uint8_t* p) {
     for (int i = 0; i < 4; ++i) if (p[i] < 32 || p[i] > 126) throw std::runtime_error("Damaged .uwu file: bad chunk name");
+}
+
+// p: the name and size of the chunk
+uint32_t checksum(const uint8_t* blob, const uint8_t* p, const uint8_t* data, size_t size) {
+    return codec_crc::crc32(data, size, codec_crc::crc32(p, 8, codec_crc::crc32(blob, HEADER_BYTES)));
 }
 
 } // namespace
@@ -54,7 +61,12 @@ const Chunk& File::need(const char* name) const {
     return *c;
 }
 
-File parse(const uint8_t* b, size_t len) {
+void verify_chunk(const uint8_t* blob, const Chunk& c) {
+    if (checksum(blob, c.v.data - CHUNK_HEADER_BYTES, c.v.data, c.v.size) != c.crc)
+        throw std::runtime_error(std::string("Damaged .uwu file: the checksum of chunk \"") + c.name + "\" does not match");
+}
+
+File parse(const uint8_t* b, size_t len, bool verify) {
     File f;
     f.head = read_header(b, len);
     for (size_t pos = HEADER_BYTES; pos < len;) {
@@ -63,6 +75,7 @@ File parse(const uint8_t* b, size_t len) {
         check_name(b + pos);
         std::memcpy(c.name, b + pos, 4);
         c.v.size = get_u32(b + pos + 4);
+        c.crc = get_u32(b + pos + 8);
         pos += CHUNK_HEADER_BYTES;
         if (c.v.size > len - pos) throw std::runtime_error("The .uwu file is truncated");
         c.v.data = b + pos;
@@ -80,6 +93,7 @@ File parse(const uint8_t* b, size_t len) {
             }
         }
         if (f.chunks.size() >= MAX_CHUNKS) throw std::runtime_error("Damaged .uwu file: too many chunks");
+        if (verify) verify_chunk(b, c);
         f.chunks.push_back(c);
     }
     return f;
@@ -91,11 +105,16 @@ View find_preview(const uint8_t* b, size_t len, Header& head) {
         if (len - pos < CHUNK_HEADER_BYTES) throw NeedMore("The preview is not complete yet");
         check_name(b + pos);
         const size_t size = get_u32(b + pos + 4);
+        const uint32_t crc = get_u32(b + pos + 8);
         const bool prev = std::memcmp(b + pos, "prev", 4) == 0;
         if (is_capital(char(b[pos]))) return {}; // image data: the preview must come before it
         pos += CHUNK_HEADER_BYTES;
         if (size > len - pos) throw NeedMore("The preview is not complete yet");
-        if (prev) return {b + pos, size};
+        if (prev) {
+            const Chunk c{"prev", {b + pos, size}, crc};
+            verify_chunk(b, c);
+            return c.v;
+        }
         pos += size;
     }
     return {};
@@ -114,8 +133,11 @@ std::vector<uint8_t> start_file(const Header& h) {
 
 void add_chunk(std::vector<uint8_t>& f, const char* name, const uint8_t* data, size_t size) {
     if (size > 0xFFFFFFFFu) throw std::invalid_argument("A .uwu chunk is limited to 4 GB");
+    if (f.size() < HEADER_BYTES) throw std::logic_error("add_chunk needs a file with a header");
+    const size_t at = f.size();
     f.insert(f.end(), name, name + 4);
     put_u32(f, uint32_t(size));
+    put_u32(f, checksum(f.data(), f.data() + at, data, size));
     if (size) f.insert(f.end(), data, data + size);
 }
 

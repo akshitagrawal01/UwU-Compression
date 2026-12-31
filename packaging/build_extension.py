@@ -18,7 +18,7 @@ FILES = [
     "background.js", "content.js", "decoder.html", "decoder.js", "worker.js",
     "viewer.html", "viewer.css", "viewer.js",
     "icons/16.png", "icons/48.png", "icons/128.png",
-    "uwu/index.js", "uwu/png.js", "uwu/dist/uwu_decoder.js", "uwu/dist/uwu_decoder.wasm",
+    "uwu/index.js", "uwu/parts.js", "uwu/png.js", "uwu/dist/uwu_decoder.js", "uwu/dist/uwu_decoder.wasm",
 ]
 
 

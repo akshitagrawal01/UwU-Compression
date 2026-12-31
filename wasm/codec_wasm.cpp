@@ -51,6 +51,25 @@ WASM_EXPORT int wasm_decode(const uint8_t* file, size_t len, uint32_t max_pixels
     return 0;
 }
 
+// Number of parts for wasm_decode_part, 1 = use wasm_decode, -1 = error. out: the whole picture, without pixels.
+WASM_EXPORT int wasm_parts(const uint8_t* file, size_t len, uint32_t max_pixels, int trusted, uint32_t* out) {
+    uwu_image img = blank();
+    int parts = 1;
+    const uint32_t flags = limits(max_pixels, trusted);
+    if (uwu_part_count_c(file, len, max_pixels, flags, &parts, &img) != 0) return -1;
+    put(img, out);
+    return parts;
+}
+
+// Returns the first row of the part in the picture, -1 = error. out: the rows of the part.
+WASM_EXPORT int wasm_decode_part(const uint8_t* file, size_t len, int part, uint32_t* out) {
+    uwu_image img = blank();
+    int y = 0;
+    if (uwu_decode_part_c(file, len, part, kFlags, &y, &img) != 0) return -1;
+    put(img, out);
+    return y;
+}
+
 WASM_EXPORT void* wasm_anim_open(const uint8_t* file, size_t len, uint32_t max_pixels, int trusted) {
     uwu_image img = blank();
     void* handle = nullptr;

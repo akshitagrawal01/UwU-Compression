@@ -12,9 +12,9 @@
 
 | Mode | What it does well | Where others are better |
 | :--- | :--- | :--- |
-| **Lossless** | 2–3% smaller than JPEG XL's slow setting (`cjxl -e 9`) on 2K photos and 12–14% smaller than WebP lossless | JPEG XL and WebP are supported by many programs |
+| **Lossless** | On 30 everyday photos: 21% smaller than JPEG XL and 32% smaller than WebP at their default settings, and about 9 times faster to save. The gain is large for photos that were once JPEGs and small for others | WebP opens about 1.5 times faster; JPEG XL and WebP are supported by many programs |
 | **Lossy** | Smaller than AVIF (speed 4, default settings) at equal quality: about 10–15% by `SSIMULACRA2`, 0–8% by most other metrics | AVIF tuned for `SSIM` or `PSNR` is 12–17% smaller at equal `PSNR-Y`; browsers open AVIF directly |
-| **JPEG packing** | Makes existing `.jpg` files about 18–23% smaller and gives back exactly the same bytes | Lepton and JPEG XL are several times faster |
+| **JPEG packing** | Makes existing `.jpg` files about 21% smaller and gives back exactly the same bytes; faster than Lepton in total on 24 test files | Lepton and JPEG XL are supported by more programs |
 
 This is a young, single-author project. No browser or phone opens `.uwu` by itself, and the lossy mode needs a patent review before commercial use. **Keep your originals.**
 
@@ -79,10 +79,10 @@ Every file starts with `UWU1` and named chunks. The image data is one of these:
 
 | Mode | Payload | Main ideas |
 | :--- | :---: | :--- |
-| **Lossless, 8-bit colour** | `LLF6` | Blended predictors that learn while coding, adaptive models with a fast rANS coder; a separate screen mode with palette, colour cache and 2-D matching |
+| **Lossless, 8-bit colour** | `LLF7` | Blended predictors that learn while coding, 16 rows at once, adaptive models with a fast rANS coder; the original colour values of pictures that were once JPEGs; a separate screen mode with palette, colour cache and 2-D matching |
 | **Lossless, gray and 9–16 bits** | `UHB1` | Learned prediction and mixed adaptive models; HDR colour information (PQ, HLG) is kept |
 | **Lossy** | `V6F4` | Blocks from 64×64 to 4×4, 35 intra modes, chroma from luma, texture-aware quantization, two clean-up filters |
-| **Packed JPEG** | `LLJ2` | Re-codes the JPEG's own numbers with predictions from the neighbouring blocks and context mixing, baseline and progressive |
+| **Packed JPEG** | `LLJ3` | Re-codes the JPEG's own numbers with predictions from the neighbouring blocks and adaptive tables, baseline and progressive |
 
 The container adds transparency (always exact), animation, tiles, a small preview, and ICC, EXIF, XMP and HDR data. The full format is in [docs/BITSTREAM_SPEC.md](docs/BITSTREAM_SPEC.md). Example files are in [samples_uwu/](samples_uwu/).
 
@@ -92,9 +92,30 @@ Output does not depend on the number of threads or the processor.
 
 ## Benchmarks (v3.0.0)
 
-Negative `%` = our files are smaller. Each table says what was compared. These are first v3 measurements on small public sets; a larger study has not been run yet.
+Negative `%` = our files are smaller. Each table says what was compared. These are first v3 measurements on small sets; a larger study has not been run yet.
 
 ### Lossless, exact pixels checked
+
+30 everyday photos and pictures (private, so nobody else can repeat this test; none was used for tuning). 26 of them had been saved as JPEG before. Sizes are for a centre cut of at most 1536×1024, speeds for 4 larger cuts on 4 cores of a laptop on mains power. Every codec returned every pixel. Default settings.
+
+| Codec | Total size | Encode, MP/s | Decode, MP/s | Peak memory |
+| :--- | :---: | :---: | :---: | :---: |
+| **UwU v3** | **21.9 MB** | `10.9` | `18.7` | 62 MB |
+| **UwU v3 `--fast`** | 22.0 MB | `11.0` | `21.1` | 62 MB |
+| JPEG XL 0.11 | 27.6 MB | `1.2` | `8.7` | 236 MB |
+| WebP 1.6 | 32.3 MB | `1.2` | **`28.8`** | 194 MB |
+| PNG (`oxipng`) | 44.6 MB | `1.1` | – | 165 MB |
+| AVIF 1.4 | 45.3 MB | `1.9` | `9.4` | 230 MB |
+
+| Average difference to UwU | JPEG XL | WebP |
+| :--- | :---: | :---: |
+| 26 pictures that were JPEGs before | `+29.5%` | `+51.0%` |
+| 4 pictures that were not, or were resized since | `+6.3%` | `+21.6%` |
+
+- Most of the lead comes from pictures that were once JPEGs, because `LLF7` recognises them. Four other pictures are too few for a firm number.
+- Speeds are rough: repeated runs often differed by 10–30%.
+
+Public sets, measured with the **previous** lossless coder (`LLF6`) and not repeated yet. On clean photos the new coder gives about the same sizes:
 
 | Images | vs `cjxl -e 9` | vs WebP lossless `-z 9` | Smaller than `cjxl -e 9` on |
 | :--- | :---: | :---: | :---: |
@@ -103,7 +124,7 @@ Negative `%` = our files are smaller. Each table says what was compared. These a
 | **Kodak**, 24 photos | **`−15.9%`** | **`−23.4%`** | 24 of 24 |
 | **Screens**, 12 images we generated | **`−21.8%`** | **`−6.9%`** | 8 of 12 |
 
-- Do not expect the Kodak number on your own photos. Those files use only part of the colour values, which `LLF6` detects, and 6 Kodak photos were used for tuning. The 2K rows are the realistic ones.
+- Do not expect the Kodak number on your own photos. Those files use only part of the colour values, which the coder detects, and 6 Kodak photos were used for tuning. The 2K rows are the realistic ones.
 - `--fast` files are 1.7–1.9% larger on the 2K sets, still smaller than `cjxl -e 9`.
 - The sizes of the other codecs were recorded for v1 on the same images.
 
@@ -131,6 +152,8 @@ These are computed metrics. Nobody has compared the images in a controlled viewi
 
 Seconds per megapixel on a 4-core / 8-thread laptop on mains power, 5 CLIC photos (2K), median of 7 rounds in shuffled order. Program start and file access are included. Other programs used about 10–25% of the processor during the test, so treat these as approximate.
 
+The lossless rows were measured with the previous coder (`LLF6`); newer lossless speeds are in the table above.
+
 | Lossless, 8 threads | Encode | Decode |
 | :--- | :---: | :---: |
 | **UwU v3** | `0.106` | `0.089` |
@@ -152,14 +175,17 @@ The size comparison above was made before the last speed-up of the lossy encoder
 
 ### JPEG packing
 
-| JPEG type | UwU `LLJ2` | Lepton | JPEG XL (`cjxl -j 1`) | Same bytes back |
-| :--- | :---: | :---: | :---: | :---: |
-| Baseline, standard tables | **`23.0%`** | `20.7%` | `17.1%` | 102 of 102 |
-| Baseline, optimized tables | **`21.7%`** | `19.3%` | `15.7%` | 102 of 102 |
-| Progressive | **`17.8%`** | `15.3%` | `11.5%` | 102 of 102 |
-| 6 camera photos, 7–19 MB each | **`22.4%`** | `20.8%` | `18.4%` | 6 of 6 |
+25 JPEG files (10 camera photos of 10 to 18 MB, 15 smaller pictures), 4 cores, one run per codec:
 
-Space saved, higher is better. Our file is smaller than Lepton's for every one of the 306 benchmark files. Lepton and JPEG XL are faster. Average seconds per camera photo (about 12 MB each) on a 4-core / 8-thread laptop: packing `1.7` for us, `0.5` for Lepton, `1.0` for JPEG XL; unpacking `1.5`, `0.3` and `0.4`.
+| | UwU `LLJ3` | Lepton | JPEG XL (`cjxl -j 1 -e 7`) |
+| :--- | :---: | :---: | :---: |
+| Files it can pack | **25** | 24 | **25** |
+| Space saved, 24 files that all three can pack | **`20.9%`** | `20.0%` | `18.4%` |
+| Packing those 24 files, seconds | **`5.96`** | `7.34` | `13.76` |
+| Unpacking those 24 files, seconds | **`5.02`** | `6.36` | `6.60` |
+| Same bytes back | 25 of 25 | 24 of 24 | 25 of 25 |
+
+Our file is smaller than Lepton's for 19 of the 24 files and larger for 5; the worst case is a 30 KB screenshot, 23% larger. In a second test with 7 alternating runs we were faster than Lepton on 21 of 24 files when packing and on 18 of 24 when unpacking (16% and 15% less time in total). JPEG XL ran as a separate program including reading and writing files, the other two as libraries in memory, so its times are a little too high. An earlier version of our coder was tuned with two of the 25 photos.
 
 ---
 

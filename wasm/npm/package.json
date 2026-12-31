@@ -11,7 +11,7 @@
     "./dist/*": "./dist/*"
   },
   "files": [
-    "index.js", "index.d.ts", "encode.js", "encode.d.ts", "png.js",
+    "index.js", "index.d.ts", "encode.js", "encode.d.ts", "parts.js", "png.js",
     "dist/uwu_decoder.js", "dist/uwu_decoder.wasm", "dist/uwu_encoder.js", "dist/uwu_encoder.wasm",
     "examples"
   ],

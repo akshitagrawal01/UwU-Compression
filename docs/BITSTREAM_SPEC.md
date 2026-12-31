@@ -8,7 +8,7 @@ Every file has the extension **`.uwu`** (MIME type `image/x-uwu`), starts with `
 
 1. Section 1: the lossy codec
 2. Section 2: the lossless codec for 8-bit images
-3. Section 3: `LLJ2`, packed JPEG files
+3. Section 3: `LLJ3`, packed JPEG files
 4. Section 4: the `UWU1` container: still images, alpha, tiles, animation, preview, metadata
 5. Section 5: `UHB1`, the lossless codec for gray planes and for 9 to 16 bits per sample
 
@@ -229,31 +229,31 @@ Both filters read up to 4 pixels outside the plane, where its border pixels are 
 
 ---
 
-## 2. `LLF6`: Lossless Image Format
+## 2. `LLF7`: Lossless Image Format
 
-8-bit RGB. All integers are little-endian. Any other magic is refused, including `LLF2`-`LLF5`.
+8-bit RGB. All integers are little-endian. Any other magic is refused, including `LLF2`-`LLF6`.
 
 ### 2.1 Header
 
 | Offset | Size | Field | Allowed |
 | ---: | ---: | --- | --- |
-| 0 | 4 | magic | `"LLF6"` |
-| 4 | 1 | `mode` | 0 Full, 1 Fast, 2 Match, 3 Screen |
-| 5 | 1 | `n`, number of stripes | 1..64 and `n <= H`; 1 for Screen |
-| 6 | 1 | `rct`, colour transform | 0..10; 0 for Screen |
-| 7 | 1 | reserved | 0 |
+| 0 | 4 | magic | `"LLF7"` |
+| 4 | 1 | `mode` | 0 Photo, 1 Match, 2 Screen |
+| 5 | 1 | `n`, number of stripes | 1..64 and `n <= ceil(H/16)`; 1 for Screen |
+| 6 | 1 | `rct`, colour transform | 0..11; 0..10 for Match; 0 for Screen |
+| 7 | 1 | flags | bit 0: the photo model remembers colours (2.4); 0 for the other modes |
 | 8 | 4 | `H` | 1..65535 |
 | 12 | 4 | `W` | 1..65535, `W*H <= 2^27`; `W*H <= 2^25` for Match |
 | 16 | 4(n-1) | byte length of stripes 0..n-2 | the last stripe takes the rest of the data |
 
-Stripe `k` holds rows `floor(H*k/n)` to `floor(H*(k+1)/n) - 1` and is decoded without any other stripe.
-Modes 0-2 with `W*H > 65536` are refused if the stripe bytes times 1024 are fewer than `W*H`.
-The encoder uses `n = clamp(floor(W*H / 393216), 1, min(H, 64))`, or `2^20` instead of `393216` for Match.
-`n` never depends on the number of CPUs.
+With `g = ceil(H/16)`, stripe `k` holds rows `min(H, 16*floor(g*k/n))` to `min(H, 16*floor(g*(k+1)/n)) - 1`.
+It is decoded without any other stripe. Modes 0 and 1 with `W*H > 65536` are refused if the bytes after the
+header times 1024 are fewer than `W*H`. The encoder uses `n = clamp(floor(W*H / 2^19), 1, min(g, 64))`, or
+`2^20` instead of `2^19` for Match. `n` never depends on the number of CPUs.
 
 ### 2.2 Colour transforms (`rct`)
 
-`a, b, d` are channels 0, 1, 2; `>>` rounds down. The encoder tries 1, 3, 0 and 7; decoders support all.
+`a, b, d` are channels 0, 1, 2; `>>` rounds down. The encoder tries 1, 3, 0, 7 and 11; decoders support all.
 
 | rct | a | b | d |
 | ---: | --- | --- | --- |
@@ -269,9 +269,71 @@ The encoder uses `n = clamp(floor(W*H / 393216), 1, min(H, 64))`, or `2^20` inst
 | 9 | B | `R - B` | `G - ((B + R) >> 1)` |
 | 10 | R | G | B |
 
-A decoded R, G or B outside 0..255 means damaged data.
+| 11 | Y | `Cb - 128` | `Cr - 128` |
 
-### 2.3 Photo stripe (modes 0-2): entropy coder
+For 0..10, a decoded R, G or B outside 0..255 means damaged data.
+
+`rct` 11 is for pictures that were once JPEG files: a JPEG decoder can produce only about a quarter of all
+colours. With `clip` to 0..255:
+
+```
+R = clip(a + ((91881*d + 32768) >> 16))
+G = clip(a + ((-22554*b - 46802*d + 32768) >> 16))
+B = clip(a + ((116130*b + 32768) >> 16))
+```
+
+A stripe with `rct` 11 starts with the pixels that do not fit: a varint (7 bits per byte, lowest first, high bit
+set when more follow) with their count, then for each a varint with the distance in pixels, in row order, from
+the one before (the first: from the start of the stripe), and its R, G and B. They replace the decoded pixels.
+
+### 2.3 Photo stripe (mode 0): order and entropy coder
+
+Rows are coded in groups of 16 (the last group may have fewer). A group has `W + 45` steps. Step `s` codes
+the pixels `x = s - 3k` of rows `k = 0..15`, skipping those outside the picture: first channel 0 of all rows,
+then channel 1, then channel 2. So each row is three pixels behind the row above it.
+
+A block is `max(1, floor(2^18 / (48W)))` groups (the last one may be shorter): 32 `u32` rANS states, then one
+stream of `u16` words shared by all. States 0..15 hold the tokens of rows 0..15, states 16..31 their signs and
+low bits. The lower bound of a state is 65536; when a state falls below it, it takes one word:
+`x = (x << 16) | word`. At the end of a block all states must be 65536, and at the end of the stripe all bytes
+must be used.
+
+One channel of one step is read in three passes over the rows:
+
+1. Token (15-bit probabilities): `v = x & 32767`, `t` = largest token with `cum[t] <= v`,
+   `x = freq * (x >> 15) + v - cum[t]`, then refill.
+2. Only if `t > 0`: `eb[t]` raw bits from the bottom of the state, then a sign with 10-bit probability
+   (negative first), then refill.
+3. Only for token 15: 5 more raw bits (bits 5-9 of the value), then refill.
+
+Residual size = `base[t] + raw`. The sample is `prediction + residual`, limited to -256..255.
+
+| t | 0-6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| base | 0-6 | 7 | 9 | 11 | 15 | 19 | 27 | 43 | 75 | 139 |
+| eb | 0 | 1 | 1 | 2 | 2 | 3 | 4 | 5 | 6 | 5 (+5) |
+
+### 2.4 Photo stripe: model
+
+The exact arithmetic, start values and update order are defined by `codec_ll_photo.cpp` and
+`codec_simd16.hpp`, which are normative. Float operations are IEEE single precision, in the written order, round
+to nearest even, without fused multiply-add; no maths library function affects the result. In outline:
+
+1. Prediction in 1/8 steps from four experts, blended by about 1/error^4 of their recent errors:
+   four fixed predictors (`N+W-NW`, `W+NE-N`, `1.5N-0.5NN`, `1.5W-0.5WW`) blended by about 1/error^2; an NLMS
+   filter with its own weights for each of the 16 rows; an NLMS filter with one set of weights for all rows; and a
+   least-squares filter, fitted for each 64 steps to the group above. The filters use 16 neighbours of
+   the same channel and 4 of each earlier channel, relative to W.
+2. The token distribution is the average of two adaptive 16-entry `u16` tables with the contexts (a) error
+   energy (32 levels) and size of the earlier channels' residuals, and (b) quantised gradients (365).
+   With flag bit 0, channels 1 and 2 add a third table, whose weight grows with the trust in a remembered value.
+   The final table is `mix + 4k`, so no token has probability 0.
+3. The remembered value comes from a 2^14-entry table of the last value seen with the same earlier channels.
+4. The adaptive filters, tables and sign models use only values from earlier steps and earlier channels.
+
+### 2.5 Match stripe (mode 1)
+
+For screenshots with many colours. Pixels are coded in row order.
 
 A stripe is a series of blocks of `max(1, floor(65536 / (3W)))` rows (the last one may be shorter). A block is
 six `u32` rANS states (token states of channels 0, 1, 2, then sign states of channels 0, 1, 2) followed by one
@@ -284,51 +346,19 @@ Within a row, step `i = -2 .. W-1` codes channel 0 at `x = i+2`, channel 1 at `x
 channel its sign and low bits. The adaptive models of a step use only values from earlier steps.
 
 - Token (15-bit probabilities): `s = x & 32767`, `t` = largest token with `cum[t] <= s`,
-  `x = freq * (x >> 15) + s - cum[t]`, then refill. `cum` is the mix of 2.4.
+  `x = freq * (x >> 15) + s - cum[t]`, then refill. `cum` is the mix described below.
 - Sign and low bits, only if `t > 0`: take `eb[t]` raw bits from the bottom of the state, then a sign with
   10-bit probability (negative first), then refill. Token 15 then takes 5 more raw bits (bits 5-9 of the
   value) and refills again.
 - Residual size = `base[t] + raw`. The sample is `prediction + residual`, limited to -256..255.
 
-| t | 0-6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| base | 0-6 | 7 | 9 | 11 | 15 | 19 | 27 | 43 | 75 | 139 |
-| eb | 0 | 1 | 1 | 2 | 2 | 3 | 4 | 5 | 6 | 5 (+5) |
+`base` and `eb` are those of 2.3. The model is defined by `codec_ll_match.cpp`: eight fixed predictors and two
+NLMS filters are blended, and one of four adaptive tables expects the sample that followed the same surroundings
+earlier in the stripe.
 
-### 2.4 Photo stripe: model
+## 3. `LLJ3` — Lossless JPEG Repackaging Format
 
-The exact arithmetic, start values and update order are defined by `codec_ll_photo.cpp` (phases 1-7), which is
-normative. Float operations are IEEE single precision, in the written order, round to nearest even, without
-fused multiply-add; no maths library function affects the result. In outline:
-
-1. Prediction in 1/8 steps from up to three experts: (Full, Match) eight fixed predictors weighted by
-   `1/(e+1)^2` of their recent errors, or (Fast) the median predictor; one NLMS filter over
-   16 neighbours of the same channel and 4 of each earlier channel, relative to W, `int16` Q13 weights;
-   (Full, Match) a second such filter chosen from 4 by local activity. Experts are blended by error^-4.
-2. The token distribution is a weighted mix of up to four adaptive 16-entry `u16` tables with contexts:
-   0 error energy (32 levels) and the size of earlier channels' residuals; 1 the same with the error of the
-   first expert (not in Fast); 2 quantised gradients (729); 3 an expected value (in Fast only for channel 2,
-   otherwise channels 1 and 2, in Match all).
-   The final table is `(mix >> 1) + 4k`, so no token has probability 0.
-3. The expected value comes from a 2^14-entry table of the last value seen for the same earlier channels, or
-   in Match from the sample that followed the same surroundings earlier in the stripe.
-
-### 2.5 Screen body (mode 3)
-
-One range-coded body for the whole image. Byte 2 selects the layout: 0 two colours, 1 up to 4096 colours,
-2 true colour. The coding tools per layout are:
-
-- `0`: **Binary byte-packed 2D-LZ77** (`npal == 2`, 8-way `hash2` + 4-way `hash4` + 16-entry `dcache` + byte-tree literals).
-- `1`: **Palette-V3 2D-LZ77** (`npal <= 4096`, WebP-style hashed color cache `cc_bits=6`, 8-way `hash3` + 4-way `hash4` + 4-way `hash2`, 32-entry `dcache`, 16 spatial offsets, bit-cost lazy parser, 3-slot `pred_ht`, MTF-16).
-- `2`: **Screen-V3 true-color** (boundary MED, mod-256 wrap, sparse `delta-x` coding, 16-entry residual tuple MTF cache).
-
-The exact syntax is defined by `codec_ll_screen.cpp`.
-
----
-
-## 3. `LLJ2` — Lossless JPEG Repackaging Format
-
-Reference files: `codec_jpeg_ll.cpp`, `codec_jpeg_ll.hpp`.
+Reference files: `codec_jpeg_ll.cpp` (JPEG reading and writing), `codec_jpeg_ctx.hpp` (coefficient coder), `codec_jpeg_model.hpp` (trained tables).
 
 Safety cap: `MAX_JPG_BYTES = 268435456` (256 MB).
 
@@ -336,10 +366,10 @@ Safety cap: `MAX_JPG_BYTES = 268435456` (256 MB).
 
 | Offset | Size | Type | Field | Description |
 | ---: | ---: | --- | --- | --- |
-| 0 | 4 | bytes | `magic` | `"LLJ2"` (`0x4C 0x4C 0x4A 0x32`) |
+| 0 | 4 | bytes | `magic` | `"LLJ3"` (`0x4C 0x4C 0x4A 0x33`) |
 | 4 | 1 | `u8` | `mode` | `0` = raw/aux fallback, `1` = DCT-domain recompressed, `2` = progressive (3.6) |
 
-- **`mode == 0`:** followed immediately by one `aux` stream holding the entire original JPEG byte sequence. Used for progressive (`SOF2`), lossless/arithmetic JPEGs, malformed Huffman reconstructions, or whenever `mode == 1` is not smaller than `9 + len`.
+- **`mode == 0`:** followed immediately by one `aux` stream holding the entire original JPEG byte sequence. Used for lossless/arithmetic JPEGs, malformed Huffman reconstructions, or whenever `mode == 1` is not smaller than `9 + len`.
 - **`mode == 1`:**
   1. `aux` stream: `hdr` — original JPEG bytes `[0 .. ecs_start)` (includes SOI, APPn, DQT, SOF, DRI, DHT, SOS).
   2. `aux` stream: `tail` — original JPEG bytes `[ecs_end .. len)` (EOI and any trailing bytes).
@@ -373,27 +403,33 @@ When `flag == 1`, tokens are coded with `SafeRCEnc` using `prev` (previous outpu
 
 The normative arithmetic is `cpp/codec_jpeg_ctx.hpp`; the encoder and the decoder are the same template. Integers only.
 
-**Bands.** `u8 bands` (1..16, at most the number of MCU rows), `bands` × `u32` LE size, then the bands. Band `i` holds the MCU rows `[mcu_h*i/bands, mcu_h*(i+1)/bands)`, starts with a fresh model, and uses nothing from other bands, so bands can be decoded in parallel. The encoder writes one band per 150,000 bytes of entropy-coded JPEG data.
+**Bands.** `u8 bands` (1..16, at most the number of MCU rows), `bands` × `u32` LE size, then the bands. Band `i` holds the MCU rows `[mcu_h*i/bands, mcu_h*(i+1)/bands)`, starts with a fresh model, and uses nothing from other bands, so bands can be decoded in parallel. The encoder writes one band per 150,000 bytes of entropy-coded JPEG data, and for small files one per 40,000 bytes up to four.
 
 **Order.** Inside a band: component by component, blocks in raster order. For each block:
-1. The number of non-zero values among the 49 coefficients with `u > 0` and `v > 0` (6-bit tree), then these coefficients in zigzag order until all non-zero ones are found.
-2. For the first row (`v = 0`), then the first column (`u = 0`): the number of non-zero values (3-bit tree), then the coefficients. Each has a prediction from the condition that the picture is continuous across the edge to the block above or to the left.
-3. The DC value as the difference from a prediction made from the pixels on both sides of the block edges.
+1. The number of non-zero values among the 49 inner coefficients (`u > 0` and `v > 0`), as two symbols: `n >> 2`, then `n & 3`.
+2. The size symbols of these coefficients in zigzag order until all non-zero ones are found; then the low bits of the large ones; then the signs.
+3. For the first row (`v = 0`), then the first column (`u = 0`): the number of non-zero values, the size symbols, the low bits, the signs. Each coefficient has a prediction from the condition that the picture is continuous across the edge to the block above or to the left.
+4. The DC value as the difference from a prediction made from the pixels on both sides of the block edges.
 
-The predictions use the quantization tables (`DQT`) of the stored JPEG header. A coefficient is coded as: not zero, exponent in unary, the bits below the top one, sign.
+The predictions use the quantization tables (`DQT`) of the stored JPEG header.
 
-**Probabilities.** Every binary decision has 7 contexts. Each context selects a counter (16-bit probability and a learning rate that falls with every visit; `2^16` counters per context). The 7 counter outputs and a constant are combined in the logistic domain by two sets of learned weights; the mean of both is refined by an interpolated correction table. The result is a 16-bit probability of a `1`. The bits more than one place below the top bit of a value use a single counter instead, chosen by the coefficient and the value so far.
+**Sizes.** A size (absolute value) is one symbol of 16. Symbols 0 to 7 are the sizes 0 to 7. Symbols 8 to 15 start at 8, 12, 16, 24, 32, 64, 128 and 256 and have 2, 2, 3, 3, 5, 6, 7 and 16 low bits. The upper four low bits are one more symbol; the rest, and all 16 bits of symbol 15, are plain bits.
 
-**Range coder.** As in 3.2, but with 16-bit probabilities: `bound = (range >> 16) * p1`; a `1` takes `range = bound`, a `0` takes `low += bound`, `range -= bound`.
+**Probabilities.** A table holds the cumulative probabilities of 16 symbols, 16 bits each, and a count of its uses. A symbol's distribution is the rounded mean of up to four tables. For the inner coefficients they are picked by an estimate of the size: a weighted sum of the same coefficient in the neighbouring blocks (`OUTER`) and of the coefficients already coded in this block (`INNER`), together with the position and the number of non-zero values. After each symbol every table used moves towards it, by `1 / uses` at first and never less than `1 / 125`. New tables start from `PRIOR`.
+
+**Signs.** Inner coefficients of the first component have plain sign bits. In the other components, up to zigzag position 44, a counter picked by the same coefficient in the components before is used. Signs of the first row, the first column and DC use counters picked by their prediction.
+
+**Range coder.** `range` has 16 bits and starts at 65535. A table entry `c` (after scaling to at least 4 of 65536 per symbol) gives the limit `(c * range) >> 16`. After each symbol `range` is shifted left until its top bit is set, and as many bits of the code value are consumed. A counter with probability `p1` splits at `(range * p1) >> 16`; the lower part means `1`. Plain bits do not pass through the range coder: they are written from the end of the band towards its start, lowest bit first.
 
 ### 3.5 Exact Byte-Restoration Guarantee
 
-During `encode()`, the encoder parses the JPEG into DCT coefficients, runs `reconstruct_ecs(jp)` using the original `DHT` tables and `DRI` restart interval, and compares the output byte-for-byte with `[ecs_start .. ecs_end)`. If lengths match and `<= 256` bytes differ, those exact diffs are stored in `fixes`; otherwise it falls back to `mode == 0`. Thus `decode(encode(jpg)) == jpg` is **always** byte-exact.
+During `encode()`, the encoder parses the JPEG into DCT coefficients, writes the Huffman data again (`Rebuild`) with the original `DHT` tables and `DRI` restart interval, and compares the output byte-for-byte with `[ecs_start .. ecs_end)`. If lengths match and `<= 256` bytes differ, those exact diffs are stored in `fixes`; otherwise it falls back to `mode == 0`. Thus `decode(encode(jpg)) == jpg` is **always** byte-exact.
 
 ### 3.6 `mode = 2`: Progressive JPEG
-- Byte at offset 4 is `2` for progressive `SOF2` DCT recompression (preserving `mode=0` fallback and `mode=1` baseline/sequential byte-identically).
+- Byte at offset 4 is `2` for progressive `SOF2` DCT recompression.
+- Per scan, after the byte fixes: `u16 nbreaks`, then `nbreaks` × `u32` LE. Runs of empty blocks normally end by the rule of the common encoders. If a file does not follow it, this list names the blocks before which a run ends.
 - Preserves all non-ECS segments, scan markers, `DRI`/`RST0..7` restart intervals, `FF 00` stuffing, exact `0`/`1` pad bits (`pad_ones_mask`), and post-EOI bytes verbatim via `compress_aux`.
-- Re-encodes decoded quantized 8×8 DCT grids as in 3.4 and enforces self-verification + safety bounds (`MAX_PROG_SCANS=64`, `huff_pool < 256`, `total_blks <= 4,000,000`, `MAX_PROG_FIXES_PER_SCAN=4096`, `MAX_PROG_FIXES_TOTAL=8192`). Falls back cleanly to `mode=0` if unsupported (e.g., `SOF10` arithmetic) or not strictly smaller.
+- Re-encodes decoded quantized 8×8 DCT grids as in 3.4 and enforces self-verification + safety bounds (`MAX_PROG_SCANS=64`, `huff_pool < 256`, `total_blks <= 12,000,000`, `MAX_PROG_FIXES_PER_SCAN=4096`, `MAX_PROG_FIXES_TOTAL=8192`). Falls back cleanly to `mode=0` if unsupported (e.g., `SOF10` arithmetic) or not strictly smaller.
 
 ---
 
@@ -415,8 +451,9 @@ Reference files: `codec_box.cpp` (header and chunks), `codec_any.cpp` (contents)
 
 ### 4.2 Chunks
 
-Chunks follow the header without gaps until the end of the file: `name[4]`, `u32 size`, `size` bytes of data. Names are printable ASCII. A decoder must
+Chunks follow the header without gaps until the end of the file: `name[4]`, `u32 size`, `u32 checksum`, `size` bytes of data. Names are printable ASCII. The checksum is the CRC-32 of PNG and zlib over the 16 bytes of the file header, then the chunk's name and size, then its data. A decoder must
 
+- refuse to decode a file with a checksum that does not match (a reader that only wants one chunk, such as the preview, may check just that one),
 - refuse a file whose last chunk is incomplete or that has other bytes after it,
 - refuse an unknown chunk whose name starts with a capital letter, and skip other unknown chunks,
 - refuse a repeated chunk (only `FRAM` repeats), more than 64 chunks besides `FRAM`, or more than 70,000 chunks.
@@ -427,7 +464,7 @@ Chunks follow the header without gaps until the end of the file: `name[4]`, `u32
 | `ALPH` | 0 | one alpha payload (4.3). Missing = opaque |
 | `TILE` | 1 | tile grid (4.4) |
 | `ANIM`, `FRAM` | 2 | animation (4.5) |
-| `JPEG` | 3 | one `LLJ2` payload. It keeps the whole JPEG file, metadata included |
+| `JPEG` | 3 | one `LLJ3` payload. It keeps the whole JPEG file, metadata included |
 | `prev` | any | preview (4.6) |
 | `cicp` | any | 4 bytes as in ITU-T H.273 and PNG `cICP`: colour primaries, transfer (16 = PQ, 18 = HLG), matrix, full-range flag (0 or 1). The decoded samples are always gray or RGB; values are passed on, not applied |
 | `mdcv` | any | mastering display, 24 bytes, the fields of PNG `mDCV` in little-endian: `u16` x,y of red, green, blue, white in steps of 0.00002, then `u32` maximum and minimum luminance in 0.0001 cd/m² |
@@ -533,9 +570,9 @@ Programs that decode files the user did not choose to open (thumbnails, web page
 
 ## 7. Not Fully Written Out Here
 
-- The lossless photo model (2.4), the screen body (2.5) and the contexts of `LLJ2` (3.4) are outlined; the C++ source gives the exact arithmetic.
-- `LLJ2`: the encoder writes at most 256 `nfix` entries, the decoder accepts up to 65535.
-- Size order differs: the container and the lossy header store `(W, H)`, `LLF6` and `UHB1` store `(H, W)`.
+- The lossless photo and match models (2.4, 2.5), the screen body (2.6) and the contexts of `LLJ3` (3.4) are outlined; the C++ source gives the exact arithmetic.
+- `LLJ3`: the encoder writes at most 256 `nfix` entries, the decoder accepts up to 65535.
+- Size order differs: the container and the lossy header store `(W, H)`, `LLF7` and `UHB1` store `(H, W)`.
 - `V6F4` uses IEEE-754 `double` arithmetic. Compilers must not merge multiply and add (`-ffp-contract=off`), or pixels can differ.
 
 ---

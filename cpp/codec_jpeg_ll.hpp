@@ -17,14 +17,14 @@ struct Stats {
     size_t out_bytes = 0;
 };
 
-// Compresses a JPEG file bit-exactly into the LLJ2 container format.
-// Baseline / Extended sequential (SOF0 / SOF1) scans use mode=1 DCT context mixing;
-// Progressive (SOF2) scans use mode=2 DCT context mixing;
+// Compresses a JPEG file bit-exactly into the LLJ3 container format.
+// Baseline / Extended sequential (SOF0 / SOF1) scans use mode=1 DCT coefficient coding;
+// Progressive (SOF2) scans use mode=2 DCT coefficient coding;
 // unsupported / exotic JPEGs cleanly fall back to mode=0 lossless framing so
 // decode(encode(jpg)) is ALWAYS byte-for-byte identical to the input file.
 std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stats = nullptr);
 
-// Reconstructs the exact original JPEG file bytes from an LLJ2 stream.
+// Reconstructs the exact original JPEG file bytes from an LLJ3 stream.
 std::vector<uint8_t> decode(const uint8_t* blob, size_t len);
 
 } // namespace codec_jpeg_ll

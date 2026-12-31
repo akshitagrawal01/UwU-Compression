@@ -273,12 +273,19 @@ def limits():
     b = C.encode(img)
     check(refused(C.decode, b"") and refused(C.decode, b"UWU1") and refused(C.decode, b[24:]) and refused(C.decode, b"\x89PNG" + b[4:]),
           "empty, short, bare payload and foreign files")
-    new = bytearray(b)
-    new += b"XTRA" + struct.pack("<I", 3) + b"abc"
-    check(refused(C.decode, new), "an unknown required chunk is refused")
-    new[-11:-7] = b"xtra"
-    check(np.array_equal(C.decode(new), C.decode(b)), "an unknown optional chunk is skipped")
+    check(repair(b) == b, "checksums are as described in the specification")
+    check(refused(C.decode, b + chunk(b[:16], b"XTRA", b"abc")), "an unknown required chunk is refused")
+    check(np.array_equal(C.decode(b + chunk(b[:16], b"xtra", b"abc")), C.decode(b)), "an unknown optional chunk is skipped")
     check(refused(C.decode, b + b[16:]) and refused(C.decode, b + b"\0"), "repeated chunks and trailing bytes are refused")
+    small = photo(40, 56)
+    for name, b in (("lossy", C.encode(small, exif=b"II*\0\x08\0\0\0\0\0\0\0\0\0")), ("lossless", C.encode(small, lossless=True)),
+                    ("tiles", C.encode(photo(128, 128), tile=64)), ("animation", C.encode_animation([small, small[::-1]], 40)), ("jpeg", C.pack_jpeg(jpeg(small)))):
+        missed = 0
+        for i in range(len(b)):
+            bad = bytearray(b)
+            bad[i] ^= 1 << (i * 5 & 7)
+            missed += not refused(C.unpack_jpeg if name == "jpeg" else C.decode, bytes(bad))
+        check(missed == 0, f"{name}: one wrong bit in any of {len(b)} bytes is noticed")
     check(all(refused(C.encode, *a, **k) for a, k in (((img.astype(float),), {}), ((img[:0],), {}), ((img,), {"q": -1}),
           ((img,), {"q": float("nan")}), ((img,), {"tile": 100}), ((img,), {"preview": 5000}), ((img,), {"advanced": "nope=1"}))),
           "bad encoder arguments")
@@ -454,6 +461,22 @@ with open(sys.argv[2], "w") as log:
 '''
 
 
+def chunk(head, name, data):
+    """A container chunk with its checksum; head: the first 16 bytes of the file."""
+    start = name + struct.pack("<I", len(data))
+    return start + struct.pack("<I", zlib.crc32(head + start + data)) + data
+
+
+def repair(b):
+    """The file with checksums that fit."""
+    b, pos = bytearray(b), 16
+    while pos + 12 <= len(b):
+        n = min(int.from_bytes(b[pos + 4:pos + 8], "little"), len(b) - pos - 12)
+        b[pos + 8:pos + 12] = struct.pack("<I", zlib.crc32(bytes(b[:16] + b[pos:pos + 8] + b[pos + 12:pos + 12 + n])))
+        pos += 12 + n
+    return bytes(b)
+
+
 def damage(rnd, good, k):
     b = bytearray(good)
     if k == 0:
@@ -469,7 +492,8 @@ def damage(rnd, good, k):
     else:                                                           # cut out or repeat a piece
         i, n = rnd.randrange(len(b)), rnd.randint(1, 40)
         b = b[:i] + b[i + n:] if rnd.random() < 0.5 else b[:i + n] + b[i:]
-    return bytes(b)
+    # Mostly with checksums that fit again, or the damage would never reach the decoders.
+    return bytes(b) if rnd.random() < 0.1 else repair(b)
 
 
 def fuzz(n):

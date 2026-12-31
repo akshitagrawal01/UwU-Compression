@@ -12,9 +12,9 @@ enum class Kind { Unknown = 0, V6 = 1, LL = 2, HBD = 3, Jpeg = 4 }; // same numb
 inline Kind kind(const uint8_t* p, size_t n) {
     static const struct { char magic[5]; Kind k; } TABLE[] = {
         {"V6F4", Kind::V6},
-        {"LLF6", Kind::LL},
+        {"LLF7", Kind::LL},
         {"UHB1", Kind::HBD},
-        {"LLJ2", Kind::Jpeg},
+        {"LLJ3", Kind::Jpeg},
     };
     if (p && n >= 4) for (const auto& t : TABLE) if (std::memcmp(p, t.magic, 4) == 0) return t.k;
     return Kind::Unknown;

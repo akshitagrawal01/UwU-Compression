@@ -115,6 +115,24 @@ UWU_API int uwu_decode_region_c(const uint8_t* blob, size_t len, int x, int y, i
     });
 }
 
+UWU_API int uwu_part_count_c(const uint8_t* blob, size_t len, uint64_t max_pixels, uint32_t decode_flags,
+                             int* out_parts, uwu_image* out) {
+    return guarded([&] {
+        need(blob && out && out_parts);
+        *out_parts = codec_any::parts(blob, len, max_pixels, decode_flags, *out);
+        return 0;
+    });
+}
+
+UWU_API int uwu_decode_part_c(const uint8_t* blob, size_t len, int part, uint32_t decode_flags, int* out_y,
+                              uwu_image* out) {
+    return guarded([&] {
+        need(blob && out && out_y);
+        codec_any::decode_part(blob, len, part, decode_flags, *out, *out_y);
+        return 0;
+    });
+}
+
 UWU_API int uwu_decode_preview_c(const uint8_t* blob, size_t len, uint32_t decode_flags, uwu_image* out) {
     return guarded([&] {
         need(blob && out);
@@ -165,8 +183,9 @@ UWU_API int uwu_get_chunk_c(const uint8_t* blob, size_t len, const char* name, u
     return guarded([&] {
         reset(out, out_len);
         need(blob && name && std::strlen(name) == 4);
-        const auto f = codec_box::parse(blob, len);
+        const auto f = codec_box::parse(blob, len, false);
         const auto* c = f.find(name);
+        if (c) codec_box::verify_chunk(blob, *c);
         return c ? give({c->v.data, c->v.data + c->v.size}, out, out_len) : 0;
     });
 }
@@ -176,10 +195,16 @@ UWU_API int uwu_jpeg_metadata_c(const uint8_t* jpg, size_t len, uint8_t** out, s
         reset(out, out_len);
         need(jpg);
         const auto j = codec_box::read_jpeg(jpg, len);
-        std::vector<uint8_t> list;
-        if (!j.icc.empty()) codec_box::add_chunk(list, "iccp", j.icc);
-        if (!j.exif.empty()) codec_box::add_chunk(list, "exif", j.exif);
-        if (!j.xmp.empty()) codec_box::add_chunk(list, "xmp ", j.xmp);
+        std::vector<uint8_t> list; // name[4], u32 size, data
+        const auto add = [&](const char* name, const std::vector<uint8_t>& data) {
+            if (data.empty()) return;
+            list.insert(list.end(), name, name + 4);
+            codec_box::put_u32(list, uint32_t(data.size()));
+            list.insert(list.end(), data.begin(), data.end());
+        };
+        add("iccp", j.icc);
+        add("exif", j.exif);
+        add("xmp ", j.xmp);
         return give(list, out, out_len);
     });
 }
