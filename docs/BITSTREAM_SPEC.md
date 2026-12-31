@@ -232,6 +232,7 @@ Both filters read up to 4 pixels outside the plane, where its border pixels are 
 ## 2. `LLF7`: Lossless Image Format
 
 8-bit RGB. All integers are little-endian. Any other magic is refused, including `LLF2`-`LLF6`.
+This format is locked since 2026-12-31: it changes only if a fault is found.
 
 ### 2.1 Header
 

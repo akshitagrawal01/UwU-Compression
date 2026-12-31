@@ -113,7 +113,8 @@ Negative `%` = our files are smaller. Each table says what was compared. These a
 | 4 pictures that were not, or were resized since | `+6.3%` | `+21.6%` |
 
 - Most of the lead comes from pictures that were once JPEGs, because `LLF7` recognises them. Four other pictures are too few for a firm number.
-- Speeds are rough: repeated runs often differed by 10–30%.
+- Speeds are rough: repeated runs often differed by 10–30%, sometimes more.
+- Setup, commands, model and all other results: [Lossless in Detail](#lossless-in-detail).
 
 Public sets, measured with the **previous** lossless coder (`LLF6`) and not repeated yet. On clean photos the new coder gives about the same sizes:
 
@@ -189,12 +190,169 @@ Our file is smaller than Lepton's for 19 of the 24 files and larger for 5; the w
 
 ---
 
+## Lossless in Detail
+
+Everything we know about the lossless mode, for people who want to study or check it. **State: locked on 2026-12-31.** The format `LLF7` stays as it is; changes are made only for faults.
+
+### How it works
+
+| Step | What happens |
+| :--- | :--- |
+| 1. Choose a model | Flat areas that end in hard edges mean a screenshot: also try the screen and match models. Otherwise the photo model |
+| 2. Choose the colours | If at least 99% of sampled pixels are colours that a JPEG decoder can produce, store the original `YCbCr` values (`rct` 11). Otherwise try 4 reversible transforms on sample rows. From 90% on, `rct` 11 is also tried on 3 bands of the picture |
+| 3. Split | One stripe per 2^19 pixels (up to 64). Each stripe can be decoded alone, so all cores can work. The number does not depend on the PC |
+| 4. Predict | 16 rows at once, each 3 pixels behind the row above. Four experts guess every value in 1/8 steps |
+| 5. Blend | The experts are weighted by about 1 / error^4 of their recent errors |
+| 6. Code | The size of the error is one of 16 tokens. Its probabilities are the average of two adaptive tables; sign and low bits follow. 32 interleaved rANS states share one stream |
+| 7. Protect | Every part of the file has a CRC-32 |
+
+| Expert | How it guesses |
+| :--- | :--- |
+| Fixed | 4 simple rules (`N+W-NW`, `W+NE-N`, `1.5N-0.5NN`, `1.5W-0.5WW`), weighted by about 1 / error^2 |
+| Filter per row | Learns after every pixel (NLMS), own weights for each of the 16 rows |
+| Shared filter | Learns after every pixel (NLMS), one set of weights for all rows |
+| Least squares | Fitted for every 64 steps from the 16 rows above |
+
+| Parameter | Value |
+| :--- | :--- |
+| Neighbours per filter | 16 from the same channel, plus 4 from each earlier channel (16 / 20 / 24) |
+| Contexts of table 1 | 32 levels of recent error × 8 sizes of the earlier channels' errors |
+| Contexts of table 2 | 365 combinations of 3 gradients |
+| Probability resolution | 15 bits for tokens, 10 bits for signs |
+| Remembered colours (optional) | Table of 2^14 entries per channel. Used only if a trial saves more than about 0.4%, because decoding gets about 40% slower. `--fast` never uses it |
+| Largest picture | 65535 pixels per side, 2^27 pixels (134 MP) in total |
+| Extra bytes per file | 44, plus 4 for each stripe after the first (without metadata) |
+
+Only integers and plain single-precision arithmetic in a fixed order are used, so AVX2, SSE2, ARM NEON, WebAssembly and plain C++ are meant to give the same files. The exact rules are in [docs/BITSTREAM_SPEC.md](docs/BITSTREAM_SPEC.md), sections 2 and 4, and in [`cpp/codec_ll_photo.cpp`](cpp/codec_ll_photo.cpp).
+
+### Main test: 30 everyday pictures
+
+| Setup | |
+| :--- | :--- |
+| Date | 2026-12-31 |
+| Pictures | 30 private photos and graphics. 26 had been saved as JPEG before, 4 had not or were resized since. Never used for tuning |
+| Preparation | The same for every codec: centre cut of at most 1536×1024 for sizes and 3072×2048 for speed, no resizing, metadata removed, stored as uncompressed PNG |
+| Computer | Laptop, AMD Ryzen 9 7940HS with 4 cores / 8 threads active, 15 GB usable memory, Windows 11 (build 26320), mains power, "Balanced" power plan |
+| Cores | Every program limited to the same 4 cores, one thread of each |
+| Speed method | 4 pictures, one job at a time, random order, up to 3 rounds (fewer for slow codecs), middle value per picture. Program start and file access are included. Decoding writes uncompressed pixels |
+| Load before the start | 10% (limit of the test: 12%) |
+| Check | Every file was decoded and compared pixel by pixel: 210 of 210 exact |
+| Our build | GCC 16.1, AVX2, profile-guided |
+
+| Codec | Command |
+| :--- | :--- |
+| UwU v3.0.0 | `codec_cli encode in out --lossless --threads 4` (and `--fast`) |
+| JPEG XL, `cjxl` 0.11.2 | `cjxl -d 0 --num_threads=4` (default effort 7) |
+| WebP 1.6.0 | `cwebp -lossless -exact -mt` |
+| WebP slow | `cwebp -lossless -exact -z 9 -mt` |
+| AVIF, `avifenc` 1.4.2 with aom 3.14.1 | `avifenc -l -j 4` |
+| PNG, `oxipng` 9.1.5 | `oxipng --strip all --threads 4` |
+
+**Size**
+
+| Codec | Total bytes | Total against UwU | Average per picture | 95% range of the average | Smallest to largest difference | UwU smaller on |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: |
+| **UwU** | **21,883,560** | – | – | – | – | – |
+| UwU `--fast` | 21,957,084 | `+0.3%` | `+0.7%` | `0.0` to `+1.7%` | `0.0` to `+10.5%` | 2 of 30, others equal |
+| JPEG XL | 27,558,125 | `+25.9%` | `+26.1%` | `+21.1` to `+31.4%` | `+2.8` to `+63.4%` | 30 of 30 |
+| WebP slow | 32,190,912 | `+47.1%` | `+46.0%` | `+39.7` to `+52.5%` | `+4.5` to `+94.9%` | 30 of 30 |
+| WebP | 32,313,410 | `+47.7%` | `+46.7%` | `+40.7` to `+52.8%` | `+6.6` to `+93.8%` | 30 of 30 |
+| PNG | 44,603,054 | `+103.8%` | `+103.1%` | `+93.4` to `+112.0%` | `+25.8` to `+142.3%` | 30 of 30 |
+| AVIF | 45,320,331 | `+107.1%` | `+113.1%` | `+99.2` to `+126.3%` | `+18.2` to `+183.3%` | 30 of 30 |
+
+Plus means larger than UwU. "`+25.9%` larger" is the same as "UwU is 21% smaller".
+
+| Average against UwU | JPEG XL | WebP | WebP slow | AVIF | PNG |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 26 pictures that were JPEGs before | `+29.5%` | `+51.0%` | `+50.2%` | `+119.8%` | `+111.2%` |
+| 4 pictures that were not, or were resized since | `+6.3%` | `+21.6%` | `+21.1%` | `+73.9%` | `+57.4%` |
+
+If you still have the original `.jpg`, pack that file instead (see JPEG packing). That is smaller again than coding its pixels.
+
+**Speed and memory**
+
+| Codec | Encode, MP/s | Decode, MP/s | Peak memory |
+| :--- | :---: | :---: | :---: |
+| **UwU** | `10.9` | `18.7` | 62 MB |
+| **UwU `--fast`** | `11.0` | `21.1` | 62 MB |
+| AVIF | `1.9` | `9.4` | 230 MB |
+| WebP | `1.2` | `28.8` | 194 MB |
+| JPEG XL | `1.2` | `8.7` | 236 MB |
+| PNG | `1.1` | not measured | 165 MB |
+| WebP slow | `0.2` | `28.2` | 510 MB |
+
+The slowest and fastest run of the same job differed by 1–34% when we encoded and by 8–60% when we decoded; for WebP by up to 13%. Large gaps are safe to quote, small ones are not.
+
+### Decoding after the last speed-up
+
+Made after the main test: about 4% less time for whole runs (5–8% inside the decoder), files unchanged. Four 4.5 to 6.3 MP pictures from the tuning set, median of 13 alternating runs, 4 cores:
+
+| Picture | Before | Now | WebP |
+| :--- | :---: | :---: | :---: |
+| Detailed, former JPEG | 244 ms | **237 ms** | 283 ms |
+| Detailed, resized | 239 ms | **219 ms** | 293 ms |
+| Simpler, former JPEG | 234 ms | 228 ms | **207 ms** |
+| Simpler, resized | 222 ms | 219 ms | **158 ms** |
+
+### What each part is worth
+
+Measured on small cuts of the 33 tuning pictures (9,456,492 bytes in total, without remembered colours). Speed: change of decoding time in the same program, accurate to about 1–2%.
+
+| Change | Size | Decoding time |
+| :--- | :---: | :---: |
+| Without the filter per row | `+0.53%` | `−6.2%` |
+| Without the shared filter | `+0.51%` | `−5.1%` |
+| Least squares every 128 steps from half the samples | `+0.24%` | `−4.3%` |
+| Least squares from half the samples | `+0.14%` | no clear gain |
+| AVX-512 instead of AVX2 | same file | `−1.7%` |
+
+None was adopted: the files would grow and WebP would still decode simple pictures faster.
+
+**Tuning set.** 33 pictures (37 MP: former JPEGs, clean resized ones, and ones saved again like messaging apps do). The codec was tuned on these, so they flatter it:
+
+| | UwU `LLF7` | `--fast` | Previous coder `LLF6` | JPEG XL `-e 7` |
+| :--- | :---: | :---: | :---: | :---: |
+| Total | **9.449 MB** | 9.481 MB | 10.754 MB | 11.276 MB |
+| Clean pictures, average | – | | `+0.2%` | `+6.9%` |
+| Former JPEGs, average | – | | `+21%` | `+35.9%` |
+
+So nearly all of the progress over `LLF6` is on former JPEGs.
+
+### Browsers, phones and older PCs
+
+| Platform | Result | State |
+| :--- | :--- | :--- |
+| Chrome 159 | 6.3 MP lossless picture: about 0.65 s with workers, 1.7 s with one core; the first one takes about 1 s | Tested, pixels exact |
+| Edge 160 | The same picture: about 0.75 s with workers, 1.9 s with one core. A second picture took 1.1–1.6 s | Tested, pixels exact |
+| PCs without AVX2 | About 4 times faster than the old fallback code. The Windows release still needs AVX2; build with `-DPORTABLE=ON` | Same files as AVX2 |
+| ARM (NEON) | Compiles, and gives the same files with simulated instructions | **Speed never measured on a real device** |
+| Firefox | – | **This version has not been confirmed in it yet** |
+
+### Safety tests
+
+| Test | Result |
+| :--- | :--- |
+| Round trip of 15,000 random small pictures with odd sizes, under memory guards | 0 errors |
+| 90,000 damaged streams given directly to the decoder, below the checksum | 0 crashes |
+| One wrong bit in every byte of 5 kinds of `.uwu` file | Every one gives an error |
+| `test_cpp.py`: 189 checks, with 300 damaged files per file kind | All passed |
+
+### What we do not know
+
+- **Clean photos:** only 4 in the main test. The lead there is small and uncertain.
+- **Repeatability:** the 30 pictures are private, so others cannot repeat the main test. A study with public pictures is still needed.
+- **Slower settings:** JPEG XL ran at its default effort. `-e 9` makes somewhat smaller files and is much slower.
+- **Other computers:** all speeds come from one laptop, and only 4 pictures were timed.
+- **Former JPEGs:** the big gain needs untouched pixels. Resizing or editing the picture removes it.
+
+---
+
 ## Platforms
 
 | Platform | State |
 | :--- | :--- |
 | [Windows](windows_wic/README.md) | Setup, viewer, converter, thumbnails, right-click menu |
-| [Chrome, Edge, Firefox extension](integrations/browser_ext/README.md) | Works in all three; not in the stores |
+| [Chrome, Edge, Firefox extension](integrations/browser_ext/README.md) | Works in all three (newest version checked in Chrome and Edge); not in the stores |
 | [npm package](wasm/README.md) and [Python wheel](packaging/README.md) | Built and tested; not published |
 | [Linux desktop](integrations/linux/README.md) | Thumbnailer and image loader; not yet run on a Linux desktop |
 | [macOS Quick Look](integrations/macos/README.md) | Source only, never compiled |
