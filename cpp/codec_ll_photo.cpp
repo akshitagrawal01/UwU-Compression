@@ -227,7 +227,8 @@ struct alignas(64) Channel {
     SignCtx sg[3][LV * 32];
     uint32_t seen[1 << SEEN_BITS];
     alignas(32) int16_t w1[MAXTAPS / 2][2][16];  // filter 1: one set of weights per lane, taps in pairs
-    int32_t w2[MAXTAPS];                         // filter 2: one set for all lanes, 8 more bits
+    alignas(16) int32_t w2[MAXTAPS];             // filter 2: one set for all lanes, 8 more bits
+    alignas(16) int16_t w2_top[MAXTAPS];         // w2 without these bits
     // The last steps: lane k of the group is at index ABOVE + k, the rows of the group above come before.
     // Row k at step s holds pixel s - SKEW * k.
     alignas(64) int16_t v[RING][LANES], r[RING][LANES];       // samples, residual sizes
@@ -238,7 +239,7 @@ struct alignas(64) Channel {
 struct Rows { // one channel
     std::vector<int16_t> above[ABOVE], above_r[ABOVE]; // the last rows of the group above
     std::vector<uint16_t> above_fix, above_exp;        // errors of the last row
-    std::vector<int16_t> px, res;                      // the current group: [step][lane]
+    std::vector<int16_t> px;                           // the current group: [step][lane]
     std::vector<int32_t> cov;                          // per tile: sums of products of the taps
     std::vector<int16_t> w3;                           // per tile: fitted weights
 };
@@ -331,12 +332,12 @@ struct Stripe {
             for (auto& half : q.w1[3])
                 for (int16_t& x : half) x = 2867;
             q.w2[6] = q.w2[7] = 2867 << 8;
+            q.w2_top[6] = q.w2_top[7] = 2867;
             Rows& r = R[c];
             for (int k = 0; k < ABOVE; ++k) { r.above[k].assign(n, 0); r.above_r[k].assign(n, 0); }
             r.above_fix.assign(n * NFIX, 0);
             r.above_exp.assign(n * NEXP, 0);
             r.px.assign(size_t(steps) * L, 0);
-            r.res.assign(size_t(steps) * L, 0);
             r.cov.assign(size_t(tiles + 2) * NCOV, 0); // an empty tile at both ends
             r.w3.assign(size_t(tiles) * MAXTAPS, 0);
             for (int t = 0; t < tiles; ++t) r.w3[size_t(t) * MAXTAPS + 6] = r.w3[size_t(t) * MAXTAPS + 7] = 2867;
@@ -385,10 +386,7 @@ private:
     void end_group(int c) {
         Rows& r = R[c];
         for (int j = 0; j < ABOVE; ++j) {
-            const int k = L - ABOVE + j;
             int16_t *a = r.above[j].data() + MARGIN, *b = r.above_r[j].data() + MARGIN;
-            const int16_t *p = r.px.data() + SKEW * k * L + k, *q = r.res.data() + SKEW * k * L + k;
-            for (int x = 0; x < W; ++x) { a[x] = p[size_t(x) * L]; b[x] = q[size_t(x) * L]; }
             for (int x = 1; x <= MARGIN; ++x) { a[-x] = a[0]; b[-x] = 0; }
             for (int x = W; x < W + MARGIN; ++x) { a[x] = a[W - 1]; b[x] = b[W - 1]; }
         }
@@ -480,14 +478,13 @@ private:
         D2 len{zero, zero}, s1 = len, s2 = len, s3 = len;
         const int16_t* w3 = R[CH].w3.data() + size_t(s / TILE) * MAXTAPS;
         for (int j = 0; j < N / 2; ++j) {
-            const auto both = [](int a, int b) { return dset(int(uint32_t(uint16_t(a)) | uint32_t(uint16_t(b)) << 16)); };
             dl[j] = zip_lo(d[2 * j], d[2 * j + 1]);
             dh[j] = zip_hi(d[2 * j], d[2 * j + 1]);
             len = dadd(len, D2{madd(dl[j], dl[j]), madd(dh[j], dh[j])});
             s1 = dadd(s1, D2{madd(dl[j], load(q.w1[j][0])), madd(dh[j], load(q.w1[j][1]))});
-            const D g2 = both(q.w2[2 * j] >> 8, q.w2[2 * j + 1] >> 8);
+            const D g2 = pair(q.w2_top + 2 * j);
             s2 = dadd(s2, D2{madd16(dl[j], g2), madd16(dh[j], g2)});
-            const D g3 = both(w3[2 * j], w3[2 * j + 1]);
+            const D g3 = pair(w3 + 2 * j);
             s3 = dadd(s3, D2{madd16(dl[j], g3), madd16(dh[j], g3)});
         }
         const auto filtered = [&](D2 x) INLINE_L {
@@ -545,7 +542,7 @@ private:
         int16_t* px = R[CH].px.data() + size_t(s) * L;
         b.val = vals;
         alignas(32) int16_t val[L], size[L];
-        alignas(32) int32_t range[L], pneg[L]; // range: start | end << 16
+        alignas(32) int32_t range[L], pneg[L]{}; // range: start | end << 16
         const auto out = [&](int k) INLINE_L { const int x = s - SKEW * k; return !ALL && (x < 0 || x >= W || k >= rows); };
         constexpr bool MEM = SEEN && CH > 0;
         uint8_t mem_tok[L], mem_side[L];
@@ -576,7 +573,7 @@ private:
                     t = 15 - count(gt(m, set(slot)));
                 }
                 b.tok[k] = t;
-                range[k] = int32_t(uint32_t(cum[t]) | uint32_t(cum[t + 1]) << 16);
+                std::memcpy(&range[k], cum + t, 4); // cum[t] | cum[t + 1] << 16
                 if constexpr (ALL) if (teach) learn<BEFORE>(k);
             }
         };
@@ -588,8 +585,9 @@ private:
             int side = 0;
             if constexpr (MEM) side = mem_tok[k] == t ? mem_side[k] : 0;
             b.sign[k] = &q.sg[side][sctx[k] + int(t == 1)];
-            pneg[k] = std::max(20, std::min(1004, b.sign[k]->p >> (16 - SBITS)));
+            pneg[k] = b.sign[k]->p >> (16 - SBITS);
         }
+        for (int32_t& p : pneg) p = std::max(20, std::min(1004, p));
         if constexpr (ENC) {
             for (int k = 0; k < L; ++k) {
                 if (out(k)) continue;
@@ -618,10 +616,17 @@ private:
         const V v = load(val);
         store(vals, v);
         store(sizes, load(size));
-        store(R[CH].res.data() + size_t(s) * L, load(size));
         store(b.neg, gt(pred, v));
         if constexpr (ALL) b.any = true;
         else for (int k = 0; k < L; ++k) if (!out(k)) learn<CH>(k);
+
+        // The last rows are read by the next group. This group is already past these columns.
+        for (int j = 0; j < ABOVE; ++j) {
+            const int k = L - ABOVE + j, x = s - SKEW * k;
+            if (!ALL && (x < 0 || x >= W)) continue;
+            R[CH].above[j][size_t(MARGIN + x)] = val[k];
+            R[CH].above_r[j][size_t(MARGIN + x)] = size[k];
+        }
 
         // Update the predictors.
         const V v8 = shl<3>(v);
@@ -647,7 +652,7 @@ private:
             store(q.w1[j][0], adds(load(q.w1[j][0]), mulhrs(shl<5>(dl[j]), g1l)));
             store(q.w1[j][1], adds(load(q.w1[j][1]), mulhrs(shl<5>(dh[j]), g1h)));
         }
-        for (int j = 0; j < N; ++j) q.w2[j] = std::max(-(32767 << 8), std::min(32767 << 8, q.w2[j] + (dsum(madd(d[j], g2)) >> 6)));
+        for (int j = 0; j < N; j += 4) nudge4(q.w2 + j, q.w2_top + j, madd(d[j], g2), madd(d[j + 1], g2), madd(d[j + 2], g2), madd(d[j + 3], g2));
         if (s % FIT_STEP == 0) {
             auto& f = q.fit[s % TILE / FIT_STEP];
             for (int j = 0; j < N; ++j) store(f[j], ALL ? d[j] : vand(on, d[j]));

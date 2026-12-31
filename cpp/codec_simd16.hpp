@@ -58,6 +58,16 @@ SIMD_INLINE int32_t dsum(D a) {
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
     return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1)));
 }
+// w += (sums of a, b, c and d) / 64, limited to 24 bits; top: w / 256
+SIMD_INLINE void nudge4(int32_t* w, int16_t* top, D a, D b, D c, D d) {
+    const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+    const __m128i s = _mm_srai_epi32(_mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)), 6), m = _mm_set1_epi32(32767 << 8);
+    __m128i* p = reinterpret_cast<__m128i*>(w);
+    const __m128i x = _mm_max_epi32(_mm_sub_epi32(_mm_setzero_si128(), m), _mm_min_epi32(m, _mm_add_epi32(_mm_load_si128(p), s)));
+    _mm_store_si128(p, x);
+    const __m128i t = _mm_srai_epi32(x, 8);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(top), _mm_packs_epi32(t, t));
+}
 // Number of lanes that are set in the result of a comparison
 SIMD_INLINE int count(V a) { return __builtin_popcount(unsigned(_mm256_movemask_epi8(a))) / 2; }
 SIMD_INLINE F2 from_u16(V x) {
@@ -381,6 +391,20 @@ template <int N> SIMD_INLINE F2 bit_power(F2 x, uint32_t c) { return {F(c - (DU(
 template <int N> SIMD_INLINE D2 dsar(D2 x) { return {dsar<N>(x.a), dsar<N>(x.b)}; }
 SIMD_INLINE D2 dadd(D2 x, D2 y) { return {dadd(x.a, y.a), dadd(x.b, y.b)}; }
 // About 1/x^2 and 1/x^4 for x >= 1, from the bits of the number (exact at powers of two).
+SIMD_INLINE D pair(const int16_t* p) { // two values, repeated
+    int32_t v;
+    std::memcpy(&v, p, 4);
+    return dset(v);
+}
+#if !defined(__AVX2__)
+SIMD_INLINE void nudge4(int32_t* w, int16_t* top, const D& a, const D& b, const D& c, const D& d) {
+    const int32_t s[4] = {dsum(a), dsum(b), dsum(c), dsum(d)};
+    for (int k = 0; k < 4; ++k) {
+        w[k] = std::max(-(32767 << 8), std::min(32767 << 8, w[k] + (s[k] >> 6)));
+        top[k] = int16_t(w[k] >> 8);
+    }
+}
+#endif
 SIMD_INLINE F2 inv2(F2 x) { return bit_power<1>(x, 3u * 0x3F800000u); }
 SIMD_INLINE F2 inv4(F2 x) { return bit_power<2>(x, 5u * 0x3F800000u); }
 
