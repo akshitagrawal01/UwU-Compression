@@ -41,7 +41,8 @@ inline const std::wstring kThumbHandler = L"\\ShellEx\\{E357FCCD-A995-4576-B01F-
 inline const std::wstring kProgId = L"uwufile";
 inline const std::wstring kAppKey = L"Software\\UwU-Compression";
 
-// WIC decoder and Explorer thumbnails.
+// WIC decoder and Explorer thumbnails. Thumbnails run in the helper process of Windows (no DisableProcessIsolation): inside
+// Explorer an old codec_native.dll would stay loaded after an update, and new files would get no thumbnails.
 inline void reg_decoder(RegList& r, const std::wstring& dll) {
     const std::wstring k = kCls + L"CLSID\\" + kDecoderClsid;
     r.sz(k, L"", L"UwU Image Decoder");
@@ -74,7 +75,6 @@ inline void reg_decoder(RegList& r, const std::wstring& dll) {
 
     const std::wstring t = kCls + L"CLSID\\" + kThumbClsid;
     r.sz(t, L"", L"UwU Thumbnail Provider");
-    r.dw(t, L"DisableProcessIsolation", 1);
     r.sz(t + L"\\InprocServer32", L"", dll);
     r.sz(t + L"\\InprocServer32", L"ThreadingModel", L"Both");
     r.sz(kCls + L".uwu" + kThumbHandler, L"", kThumbClsid);
