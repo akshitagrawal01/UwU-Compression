@@ -6,7 +6,7 @@ v3 uses a new file format. It does not open v1 or v2 files. v1.0.0 to v2.0.1 all
 
 - **New format:** every file starts with `UWU1` and holds named chunks. The old formats and their code are gone; old files are refused with a clear message.
 - **Lossless (`LLF7`):** new photo codec, smaller and several times faster than v2. It codes 16 rows at once, and it recognises pictures that were once JPEG files, which makes them much smaller than other lossless formats do.
-- **Lossy (`V6F4`):** tuned for how images look (texture-aware quantization). `--psnr` gives the lowest pixel error instead. Rewritten in single precision: opens and saves faster and needs less memory for decoding. The tools `MRL`, `TIMD` and `ITMP` were removed.
+- **Lossy (`V6F5`):** tuned for how images look (texture-aware quantization). `--psnr` gives the lowest pixel error instead. Rewritten in single precision: opens and saves faster and needs less memory for decoding. The tools `MRL`, `TIMD` and `ITMP` were removed. Blocks are predicted with sharper interpolation and blended with their neighbours.
 - **JPEG packing (`LLJ4`):** new coder, smaller and much faster than v2, with statistics learnt in advance, which helps small files most; it uses several threads for large files. Progressive JPEGs up to 256 megapixels (4:4:4), and those with unusual runs of empty blocks, are now packed too.
 - **New abilities:** 9 to 16 bits (lossless), gray, HDR information, animation, tiles with region decoding, small previews, checking after encoding.
 - **Windows:** `UwU-Setup.exe` with uninstaller, new converter and viewer, transparency in thumbnails, right-click menu. The converter puts a small preview into large pictures, so Explorer shows their thumbnails quickly.

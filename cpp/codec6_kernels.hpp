@@ -369,6 +369,7 @@ struct Refs {
     alignas(32) float buf[2][2][2 * MID];
     int ml = 0;        // Hb + Wb pixels on each side
     float dc = 0.0f;
+    bool fine = false;  // TOOL_FINE
     float* line(bool smooth, bool rev) { return buf[smooth][rev] + MID; }
     const float* line(bool smooth, bool rev) const { return buf[smooth][rev] + MID; }
 
@@ -472,6 +473,7 @@ V6_INLINE void transpose8(const float* a, int as, float* b, int bs) {
 }
 
 // Directions 2..34 like in HEVC; hm >= 18 predicts from the row above, the others from the left column.
+// Between two pixels: linear, or with TOOL_FINE cubic (Catmull-Rom, sharper) on the line that is not smoothed.
 inline void pred_angular(const Refs& R, bool smooth, int hm, int Hb, int Wb, float* out) {
     const bool vert = hm >= 18;
     const int a = ANG[hm - 2], rows = vert ? Hb : Wb, cols = vert ? Wb : Hb;
@@ -480,9 +482,9 @@ inline void pred_angular(const Refs& R, bool smooth, int hm, int Hb, int Wb, flo
     const int lo = (rows * a) >> 5;
     if (lo < -1) {
         float* e = ext + Refs::MID;
-        std::memcpy(e, ref, size_t(cols + 1) * 4);
+        std::memcpy(e, ref, size_t(cols + 3) * 4);
         const int inv = tbl().INV_ARR[-a];
-        for (int k = lo; k < 0; ++k) e[k] = ref[-std::min(((-k) * inv + 128) >> 8, R.ml)];
+        for (int k = lo - 1; k < 0; ++k) e[k] = ref[-std::min(((-k) * inv + 128) >> 8, R.ml)];
         ref = e;
     }
     float* dst = vert ? out : tmp;
@@ -490,7 +492,15 @@ inline void pred_angular(const Refs& R, bool smooth, int hm, int Hb, int Wb, flo
         const int pos = (r + 1) * a;
         const float f1 = float(pos & 31) * 0.03125f, f0 = 1.0f - f1;
         const float* s = ref + 1 + (pos >> 5);
-        if (cols == 4) store(dst, load<F4>(s) * f0 + load<F4>(s + 1) * f1);
+        if (R.fine && !smooth && f1 > 0.0f) {
+            const float t2 = f1 * f1, t3 = t2 * f1;
+            const float g0 = -0.5f * (t3 - 2.0f * t2 + f1), g1 = 1.5f * t3 - 2.5f * t2 + 1.0f, g3 = -0.5f * (t2 - t3), g2 = 1.0f - g0 - g1 - g3;
+            const auto cubic = [&]<class V>(V, int c) {
+                store(dst + c, load<V>(s + c - 1) * g0 + load<V>(s + c) * g1 + load<V>(s + c + 1) * g2 + load<V>(s + c + 2) * g3);
+            };
+            if (cols == 4) cubic(F4{}, 0);
+            else for (int c = 0; c < cols; c += 8) cubic(F8{}, c);
+        } else if (cols == 4) store(dst, load<F4>(s) * f0 + load<F4>(s + 1) * f1);
         else for (int c = 0; c < cols; c += 8) store(dst + c, load<F8>(s + c) * f0 + load<F8>(s + c + 1) * f1);
     }
     if (vert) return;
@@ -500,6 +510,30 @@ inline void pred_angular(const Refs& R, bool smooth, int hm, int Hb, int Wb, flo
     } else {
         for (int r = 0; r < Hb; r += 8)
             for (int c = 0; c < Wb; c += 8) transpose8(tmp + c * Hb + r, Hb, out + r * Wb + c, Wb);
+    }
+}
+
+// TOOL_FINE: DC, planar, straight down (27) and straight across (11) lean towards the pixels next to the block: the weight
+// of a pixel at distance k is 1/2 at the edge and halves every 1, 2 or 4 pixels, depending on the block size.
+inline void edge_blend(const Refs& R, int m, int Hb, int Wb, float* out) {
+    const float* a = R.line(false, false);
+    const int scale = (std::bit_width(unsigned(Hb)) + std::bit_width(unsigned(Wb)) - 4) >> 2;
+    const int reach = 3 << scale;  // the weights are 0 from here on
+    const int nr = std::min(Hb, reach), nc = std::min(Wb, reach);
+    float w[64]{};
+    for (int k = 0; k < std::max(nr, nc); ++k) w[k] = float(32 >> ((k << 1) >> scale)) * 0.015625f;
+    if (m == 27) {
+        for (int r = 0; r < Hb; ++r)
+            for (int c = 0; c < nc; ++c) out[r * Wb + c] += w[c] * (a[-1 - r] - a[0]);
+    } else if (m == 11) {
+        for (int r = 0; r < nr; ++r)
+            for (int c = 0; c < Wb; ++c) out[r * Wb + c] += w[r] * (a[1 + c] - a[0]);
+    } else {
+        for (int r = 0; r < Hb; ++r) {
+            const float wt = r < nr ? w[r] : 0.0f, l = a[-1 - r];
+            for (int c = 0; c < (r < nr ? Wb : nc); ++c)
+                out[r * Wb + c] = (1.0f - w[c] - wt) * out[r * Wb + c] + w[c] * l + wt * a[1 + c];
+        }
     }
 }
 
@@ -515,6 +549,7 @@ inline void predict(const Refs& R, int m, int si, int Hb, int Wb, float* out) {
     else if (m == 1) { if (Wb == 4) pred_planar<F4>(R, Hb, Wb, out); else pred_planar<F8>(R, Hb, Wb, out); }
     else if (m == 2) { if (Wb == 4) pred_paeth<F4>(R, Hb, Wb, out); else pred_paeth<F8>(R, Hb, Wb, out); }
     else pred_angular(R, smooth_refs(m, si), m - 1, Hb, Wb, out);
+    if (R.fine && (m < 2 || m == 11 || m == 27)) edge_blend(R, m, Hb, Wb, out);
 }
 
 // Mean of the row above and the column to the left, or of the block itself without neighbours.

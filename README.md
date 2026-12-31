@@ -81,7 +81,7 @@ Every file starts with `UWU1` and named chunks. The image data is one of these:
 | :--- | :---: | :--- |
 | **Lossless, 8-bit colour** | `LLF7` | Blended predictors that learn while coding, 16 rows at once, adaptive models with a fast rANS coder; the original colour values of pictures that were once JPEGs; a separate screen mode with palette, colour cache and 2-D matching |
 | **Lossless, gray and 9–16 bits** | `UHB1` | Learned prediction and mixed adaptive models; HDR colour information (PQ, HLG) is kept |
-| **Lossy** | `V6F4` | Blocks from 64×64 to 4×4, 35 intra modes, chroma from luma, texture-aware quantization, two clean-up filters |
+| **Lossy** | `V6F5` | Blocks from 64×64 to 4×4, 35 intra modes, chroma from luma, texture-aware quantization, two clean-up filters |
 | **Packed JPEG** | `LLJ4` | Re-codes the JPEG's own numbers with predictions from the neighbouring blocks and adaptive tables that start with statistics learnt in advance, baseline and progressive |
 
 The container adds transparency (always exact), animation, tiles, a small preview, and ICC, EXIF, XMP and HDR data. The full format is in [docs/BITSTREAM_SPEC.md](docs/BITSTREAM_SPEC.md). Example files are in [samples_uwu/](samples_uwu/).
@@ -130,6 +130,8 @@ Public sets, measured with the **previous** lossless coder (`LLF6`) and not repe
 - The sizes of the other codecs were recorded for v1 on the same images.
 
 ### Lossy, Kodak, 24 photos
+
+Measured with the **previous** lossy coder (`V6F4`) and not repeated yet; this also holds for the lossy speeds below. In a test on 12 other pictures that were not used for tuning, `V6F5` files were 3.6% (`SSIMULACRA2`) to 9.6% (`PSNR`) smaller than those of `V6F4`.
 
 Median file size difference at equal quality (BD-rate), all AVIF at `avifenc` speed 4:
 

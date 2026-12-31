@@ -11,7 +11,7 @@
 
 namespace codec6 {
 
-constexpr uint8_t MAGIC_V6[4] = {'V', '6', 'F', '4'};
+constexpr uint8_t MAGIC_V6[4] = {'V', '6', 'F', '5'};
 constexpr uint32_t MAX_DIM_V6 = 65535;
 constexpr uint64_t MAX_PIXELS_V6 = 134217728ULL;
 

@@ -14,7 +14,7 @@ Every file has the extension **`.uwu`** (MIME type `image/x-uwu`), starts with `
 
 ---
 
-## 1. `V6F4` — Lossy Image Format
+## 1. `V6F5` — Lossy Image Format
 
 Source: `cpp/codec6.cpp`, `codec6_coder.hpp`, `codec6_kernels.hpp`, `codec6_pipeline.hpp`, `codec6_tables.hpp`, `codec6_ctx.hpp`, `codec6_dct_data.hpp`.
 There is one version. Streams with any other magic (also the earlier development formats) are refused.
@@ -31,7 +31,7 @@ There is one version. Streams with any other magic (also the earlier development
 
 | Offset | Size | Type | Field | Rule |
 | ---: | ---: | --- | --- | --- |
-| 0 | 4 | bytes | magic | `"V6F4"` |
+| 0 | 4 | bytes | magic | `"V6F5"` |
 | 4 | 2 | `u16` | `W` | `1..65535` |
 | 6 | 2 | `u16` | `H` | `1..65535`, `W*H <= MAX_PIXELS_V6` |
 | 8 | 4 | `f32` | `Q` | luma quantizer step, `0 < Q <= 1000` |
@@ -56,8 +56,9 @@ If `tools` has `LOSSLESS`, the header ends after 14 bytes and the rest is one co
 | 6 | `MTS` | DST-VII for blocks up to 16×16 |
 | 7 | `WPP` | one band per CTU row with context hand-over |
 | 8 | `SCC` | block copy and palette, only valid with `C444` |
+| 9 | `FINE` | cubic interpolation and edge blending in the intra prediction (1.10) |
 
-Bits 9–15 must be 0; a decoder refuses them as "newer version". A decoder built with `V6_CONSERVATIVE_ONLY` contains only bits 0–3 and refuses streams that set any of bits 4–8.
+Bits 10–15 must be 0; a decoder refuses them as "newer version". A decoder built with `V6_CONSERVATIVE_ONLY` contains only bits 0–3 and refuses streams that set any of bits 4–9.
 
 ### 1.4 Payload after the 18-byte header
 
@@ -185,6 +186,10 @@ CTUs in raster order; in each a depth-first walk from `(lv = 0, N = 64)`:
   - `1` = Planar (`0.5 * (((1-wh)*L[r] + wh*T[Wb-1]) + (T[c]*(1-wv) + wv*L[Hb-1]))`, `wh = (c+1)*(1/Wb)`, `wv = (r+1)*(1/Hb)`).
   - `2` = Paeth predictor on `(T[c], L[r], C)` with `b = T[c] + L[r] - C`: `L` if it is at least as close to `b` as both others, else `T` if at least as close as `C`, else `C`.
   - `3..35` = 33 angular modes using `ANG[m-3]` (`{32,26,21,17,13,9,5,2,0,-2,...,-32}`), 1/32-pixel linear interpolation, optional 3-tap `[1,2,1]/4` reference smoothing when `min(|(m-1)-26|, |(m-1)-10|) > THR_ARR[si]` (`{0,0,1,7,99}`; `s[pos>>5]*(1-f) + s[(pos>>5)+1]*f`, `f = (pos mod 32)/32`), and negative-angle side extension via `INV_ARR = {2→4096, 5→1638, 9→910, 13→630, 17→482, 21→390, 26→315, 32→256}`.
+- **With `FINE`:**
+  - Angular modes whose line is not smoothed interpolate with four pixels when `f > 0`: `((s[i-1]*g0 + s[i]*g1) + s[i+1]*g2) + s[i+2]*g3`, `i = pos>>5`, `t2 = f*f`, `t3 = t2*f`, `g0 = -0.5*((t3 - 2*t2) + f)`, `g1 = (1.5*t3 - 2.5*t2) + 1`, `g3 = -0.5*(t2 - t3)`, `g2 = ((1 - g0) - g1) - g3`. The side extension covers one more pixel (`k >= ((rows*ANG) >> 5) - 1`).
+  - Afterwards modes `0`, `1`, `11` and `27` are blended with the pixels next to the block. `w[k] = (32 >> ((k<<1) >> s)) / 64` for `k < 3 << s`, else 0, with `s = (log2(Hb) + log2(Wb) - 2) >> 2`.
+    - Modes 0 and 1: `p = (((1 - w[c]) - w[r])*p + w[c]*L[r]) + w[r]*T[c]`. Mode 27: `p += w[c]*(L[r] - C)`. Mode 11: `p += w[r]*(T[c] - C)`.
 - **CfL:** `pred = dc + cfa/16 * (Lds - lbnd)`; `dc` is the mean of the chroma pixels directly above and left, `lbnd` the mean of `Lds` at the same places (block mean if neither exists).
 
 ### 1.11 Dequantization & Transforms
@@ -574,7 +579,7 @@ Programs that decode files the user did not choose to open (thumbnails, web page
 - The lossless photo and match models (2.4, 2.5), the screen body (2.6) and the contexts of `LLJ4` (3.4) are outlined; the C++ source gives the exact arithmetic.
 - `LLJ4`: the encoder writes at most 256 `nfix` entries, the decoder accepts up to 65535.
 - Size order differs: the container and the lossy header store `(W, H)`, `LLF7` and `UHB1` store `(H, W)`.
-- `V6F4` uses IEEE-754 `double` arithmetic. Compilers must not merge multiply and add (`-ffp-contract=off`), or pixels can differ.
+- `V6F5` uses IEEE-754 `double` arithmetic. Compilers must not merge multiply and add (`-ffp-contract=off`), or pixels can differ.
 
 ---
 

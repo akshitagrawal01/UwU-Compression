@@ -17,8 +17,9 @@ enum Tool : uint16_t {
     TOOL_MTS      = 1 << 6,   // DST-VII transforms
     TOOL_WPP      = 1 << 7,   // wavefront rows with context hand-over
     TOOL_SCC      = 1 << 8,   // block copy and palette for screen content
+    TOOL_FINE     = 1 << 9,   // cubic interpolation and edge blending in the intra prediction
 };
-constexpr uint16_t ALL_TOOLS = 0x1FF;
+constexpr uint16_t ALL_TOOLS = 0x3FF;
 constexpr uint16_t CONSERVATIVE_TOOLS = TOOL_C444 | TOOL_LOSSLESS | TOOL_AQ | TOOL_CDEF;
 #if defined(V6_CONSERVATIVE_ONLY)
 constexpr uint16_t BUILD_TOOLS = CONSERVATIVE_TOOLS;

@@ -11,7 +11,7 @@ enum class Kind { Unknown = 0, V6 = 1, LL = 2, HBD = 3, Jpeg = 4 }; // same numb
 
 inline Kind kind(const uint8_t* p, size_t n) {
     static const struct { char magic[5]; Kind k; } TABLE[] = {
-        {"V6F4", Kind::V6},
+        {"V6F5", Kind::V6},
         {"LLF7", Kind::LL},
         {"UHB1", Kind::HBD},
         {"LLJ4", Kind::Jpeg},

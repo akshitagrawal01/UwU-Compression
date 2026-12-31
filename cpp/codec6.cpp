@@ -15,12 +15,12 @@ namespace codec6 {
 namespace {
 
 // Encoder tuning
-constexpr double LAMBDA_K = 0.08;       // lambda = LAMBDA_K * Q^2
-constexpr double AQ_STRENGTH = 0.325;   // octaves of quantizer step per unit of activity
-constexpr double MASK_P = 0.8;          // octaves of lambda per unit of activity
+constexpr double LAMBDA_K = 0.065, LAMBDA_K_PSNR = 0.08;  // lambda = LAMBDA_K * Q^2
+constexpr double AQ_STRENGTH = 0.38;    // octaves of quantizer step per unit of activity
+constexpr double MASK_P = 0.5;          // octaves of lambda per unit of activity
 constexpr double MASK_CLAMP = 1.5;
 constexpr double Q_SCALE = 0.75;        // keeps the visual quality of a given Q close to PSNR tuning despite the matrix
-constexpr int QM_LUMA = 20, QM_CHROMA = 20, CHROMA_Q = 50;  // header units, see struct Header
+constexpr int QM_LUMA = 23, QM_CHROMA = 28, CHROMA_Q = 58;  // header units, see struct Header
 
 struct PlaneParams {
     int pid = 0;
@@ -328,6 +328,7 @@ inline LeafRes eval_block(const CtuEnc& E, int y, int x, int Hb, int Wb, int sca
     // Below this residual energy every coefficient is certain to quantize to 0 (Parseval)
     const double zt = 0.5 * (pp.Q + pp.qp.lam_dR[1] * B.lam_mod / pp.Q) * E.q_scale;
 
+    R.fine = pp.has(TOOL_FINE);
     fill_refs(R, E.rec + E.at(y, x), E.stride, E.map_at(y, x), E.ms, y, x, Hb, Wb, E.W);
     R.smooth(); R.reverse(false); R.reverse(true);
     likely_modes(E.map_at(y, x), E.ms, y, x, Hb, Wb, S.mpm);
@@ -1111,10 +1112,10 @@ PlaneParams make_plane_params(const Header& h, int pid) {
     return pp;
 }
 
-void add_encoder_params(PlaneParams& pp, bool quick, bool realtime) {
+void add_encoder_params(PlaneParams& pp, bool quick, bool realtime, bool psnr) {
     if (quick) pp.limit2 = pp.limit3 = 1.1f;
     pp.ntx = realtime ? 1 : 3;
-    pp.lam = LAMBDA_K * pp.Q * pp.Q;
+    pp.lam = (psnr ? LAMBDA_K_PSNR : LAMBDA_K) * pp.Q * pp.Q;
     const auto& Tab = tbl();
     pp.qp.Q = float(pp.Q); pp.qp.lam = float(pp.lam);
     for (int i = 1; i < 512; ++i) pp.qp.lam_dR[i] = float(pp.lam) * (Tab.LVL_LUT[i] - Tab.LVL_LUT[i - 1]);
@@ -1191,6 +1192,7 @@ struct CtuDec {
         const ptrdiff_t at = ptrdiff_t(y - y0) * stride + (x - x0);
         uint8_t* mp = map + (y - y0) / MAP_UNIT * ms + (x - x0) / MAP_UNIT;
         Refs& R = S.refs;
+        R.fine = pp.has(TOOL_FINE);
         fill_refs(R, rec + at, stride, mp, ms, y, x, Hb, Wb, W);
         if (m == CFL) {
             const float *l = lds + at, mean = cfl_mean(l, stride, y, x, Hb), alpha = float(cfa) * 0.0625f;
@@ -1526,7 +1528,7 @@ EncodeResult encode(const uint8_t* rgb, int H, int W, double Q, const EncodeOpti
     auto code_plane = [&](int pid, int threads) {
         auto& p = side.p[pid];
         PlaneParams pp = make_plane_params(hd, pid);
-        add_encoder_params(pp, quick, opt.realtime);
+        add_encoder_params(pp, quick, opt.realtime, opt.psnr);
         std::vector<float> act8;
         const int8_t* dqp = nullptr;
         if (pid == 0 && !opt.psnr) {
