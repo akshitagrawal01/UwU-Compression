@@ -11,8 +11,16 @@
 *.gcno
 *.pdb
 build/
-release/
 cpp/pgo_data/
+
+# Finished files, each in the folder of its app
+/apps/windows/*.zip
+/apps/browser/*.zip
+/apps/browser/ext-*/
+/apps/web/*.tgz
+/apps/python/*.whl
+/apps/python/*.tar.gz
+/docs/release_notes/
 
 # Python caches
 __pycache__/

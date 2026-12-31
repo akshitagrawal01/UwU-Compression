@@ -70,18 +70,18 @@ jobs:
         run: |
           $env:PATH = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:PATH"
           $env:CXX = "g++"; $env:CC = "gcc"; $env:CMAKE_GENERATOR = "Ninja"
-          python -m build --outdir release
+          python -m build --outdir apps/python
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m venv wheel_test
-          wheel_test\Scripts\python -m pip install (Get-Item release\*.whl).FullName pillow
+          wheel_test\Scripts\python -m pip install (Get-Item apps\python\*.whl).FullName pillow
           wheel_test\Scripts\python apps\python\test_wheel.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-windows
           path: |
-            release/*.whl
-            release/*.tar.gz
+            apps/python/*.whl
+            apps/python/*.tar.gz
           if-no-files-found: error
 
   wheels:
@@ -97,11 +97,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install cibuildwheel
-      - run: python -m cibuildwheel --output-dir release
+      - run: python -m cibuildwheel --output-dir apps/python
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.os }}
-          path: release/*.whl
+          path: apps/python/*.whl
           if-no-files-found: error
 
   web:
@@ -127,8 +127,8 @@ jobs:
       - name: Browser extension
         run: |
           python3 apps/packaging/build_extension.py --unpacked
-          npx --yes web-ext@10 lint --self-hosted --warnings-as-errors --source-dir release/ext-firefox
-          (cd apps/web/npm && npm pack --pack-destination ../../../release)
+          npx --yes web-ext@10 lint --self-hosted --warnings-as-errors --source-dir apps/browser/ext-firefox
+          (cd apps/web/npm && npm pack --pack-destination ..)
       - name: Extension in Chrome
         run: node apps/packaging/test_extension.mjs chrome "$(command -v google-chrome)"
       - name: Extension in Firefox
@@ -137,8 +137,8 @@ jobs:
         with:
           name: web
           path: |
-            release/*.zip
-            release/*.tgz
+            apps/browser/*.zip
+            apps/web/*.tgz
           if-no-files-found: error
 
   linux-desktop:

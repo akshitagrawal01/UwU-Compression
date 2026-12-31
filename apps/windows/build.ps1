@@ -1,14 +1,14 @@
 # Builds everything for Windows, including UwU-Setup.exe.
 # The codec must be built first (cpp\build_pgo.ps1 or cpp\build.ps1). -CodecDir: folder with codec_native.dll,
 # codec_cli.exe, uwu_any.h, uwu_version.h and stb_image.h, normally ..\..\cpp.
-# Results go to release\windows.
+# UwU-Setup.exe goes to this folder, the programs packed inside it to build.
 param([string]$CodecDir = "", [string]$OutDir = "")
 
 $ErrorActionPreference = "Stop"
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $CodecDir) { $CodecDir = Join-Path $here "..\..\cpp" }
-if (-not $OutDir) { $OutDir = Join-Path $here "..\..\release\windows"; New-Item -ItemType Directory -Force $OutDir | Out-Null }
+if (-not $OutDir) { $OutDir = Join-Path $here "build"; New-Item -ItemType Directory -Force $OutDir | Out-Null }
 $codec = (Resolve-Path $CodecDir).Path
 $out = (Resolve-Path $OutDir).Path
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("uwu_build_" + $PID)
@@ -57,7 +57,8 @@ try {
     Invoke-Tool "$tmp\pack_payload.exe" (@("$tmp\payload.bin") + $files + (Join-Path $here "..\..\LICENSE"))
     $payload = "$tmp\payload.bin".Replace("\", "/")
     New-Program "uwu_setup.cpp" "UwU-Setup.exe" "UwU-Compression Setup" @() @("#define PAYLOAD `"$payload`"")
-    Write-Host "Done: $out\UwU-Setup.exe"
+    Move-Item "$out\UwU-Setup.exe" "$here\UwU-Setup.exe" -Force
+    Write-Host "Done: $here\UwU-Setup.exe"
 } finally {
     Remove-Item -Recurse -Force $tmp
 }

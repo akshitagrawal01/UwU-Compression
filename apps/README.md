@@ -1,6 +1,6 @@
 # Apps
 
-Everything that opens or makes `.uwu` files, one folder each. The codec itself is in [`cpp/`](../cpp). Finished files go to `release/`, which git ignores.
+Everything that opens or makes `.uwu` files, one folder each. The codec itself is in [`cpp/`](../cpp). The finished file of each app (setup, zip, package) is made in the same folder; git ignores it.
 
 | For | Folder | State |
 | --- | --- | --- |

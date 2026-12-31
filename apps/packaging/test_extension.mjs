@@ -15,7 +15,7 @@ if (!['chrome', 'firefox'].includes(kind) || !exe) {
   console.error('Usage: node test_extension.mjs chrome|firefox path-to-browser');
   process.exit(2);
 }
-const extension = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'release', `ext-${kind}`);
+const extension = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'browser', `ext-${kind}`);
 const profile = mkdtempSync(path.join(tmpdir(), 'uwu-ext-'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

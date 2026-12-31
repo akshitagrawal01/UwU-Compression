@@ -1,19 +1,19 @@
 # Packages
 
-Scripts that make files to install or upload. Results go to `release/`, which git ignores. **Nothing here publishes anything.** The package names `uwu-codec` (Python) and `uwu-image` (npm) are suggestions; check that they are free before publishing.
+Scripts that make files to install or upload. Each result goes to the folder of its app; git ignores it. **Nothing here publishes anything.** The package names `uwu-codec` (Python) and `uwu-image` (npm) are suggestions; check that they are free before publishing.
 
 | What | Command | Result |
 | --- | --- | --- |
 | Browser extension | `powershell apps/web/build_wasm.ps1`, then `python apps/packaging/build_extension.py` | Store zips for Chrome/Edge and Firefox (`--unpacked`: also folders for testing) |
 | npm package | `powershell apps/web/build_wasm.ps1`, then `npm pack` in `apps/web/npm` | `uwu-image-*.tgz` |
-| Python wheel | `python -m build --outdir release` | `uwu_codec-*.whl` and source package |
-| Linux wheels | `python -m cibuildwheel --output-dir release` (needs Docker) | manylinux wheels |
+| Python wheel | `python -m build --outdir apps/python` | `uwu_codec-*.whl` and source package |
+| Linux wheels | `python -m cibuildwheel --output-dir apps/python` (needs Docker) | manylinux wheels |
 
 The WebAssembly build needs Emscripten. The wheel needs a C++20 compiler: GCC or Clang, not Microsoft's `cl`. On Windows with MSYS2:
 
 ```powershell
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"; $env:CC = "gcc"; $env:CXX = "g++"; $env:CMAKE_GENERATOR = "Ninja"
-python -m build --outdir release
+python -m build --outdir apps/python
 ```
 
 To put an existing (for example profile-guided) library in the wheel instead of compiling one, add `-Ccmake.define.CODEC_PREBUILT_LIB=<full path>`.

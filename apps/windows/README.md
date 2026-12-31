@@ -50,8 +50,8 @@ not work.
 
 ```powershell
 ..\..\cpp\build_pgo.ps1   # the codec first
-.\build.ps1              # everything else, ends with release\windows\UwU-Setup.exe
-..\..\release\windows\wic_selftest.exe ..\..\samples_uwu\*.uwu
+.\build.ps1              # everything else, ends with UwU-Setup.exe in this folder
+.\build\wic_selftest.exe ..\..\samples_uwu\*.uwu
 ```
 
 (MSYS2 UCRT64 with g++ in `C:\msys64\ucrt64`; no other tools or libraries.)

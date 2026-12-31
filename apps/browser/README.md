@@ -7,7 +7,7 @@ Nothing leaves your computer.
 ## Build
 
 1. `apps/web/build_wasm.ps1` (needs [Emscripten](https://emscripten.org)) makes the decoder.
-2. `python apps/packaging/build_extension.py` makes, in `release/`:
+2. `python apps/packaging/build_extension.py` makes, in this folder:
    - `uwu-viewer-<version>-chrome.zip` (Chrome Web Store and Edge Add-ons) and `...-firefox.zip` (addons.mozilla.org)
    - with `--unpacked` also `ext-chrome/` and `ext-firefox/`: folders to load while testing
 
@@ -17,8 +17,8 @@ The two builds differ only in `manifest.json`: Firefox uses background scripts w
 
 Build with `--unpacked` first.
 
-- Chrome: `chrome://extensions`, Edge: `edge://extensions`. Turn on Developer mode, choose **Load unpacked** and pick `release/ext-chrome`.
-- Firefox 142 or newer: `about:debugging#/runtime/this-firefox`, **Load Temporary Add-on**, pick `release/ext-firefox/manifest.json`. It is removed when Firefox closes. A permanent install needs signing by Mozilla.
+- Chrome: `chrome://extensions`, Edge: `edge://extensions`. Turn on Developer mode, choose **Load unpacked** and pick `apps/browser/ext-chrome`.
+- Firefox 142 or newer: `about:debugging#/runtime/this-firefox`, **Load Temporary Add-on**, pick `apps/browser/ext-firefox/manifest.json`. It is removed when Firefox closes. A permanent install needs signing by Mozilla.
 
 `node apps/packaging/test_extension.mjs chrome|firefox <path to the browser>` tests the build in a real browser with an empty profile.
 

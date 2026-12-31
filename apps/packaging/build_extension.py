@@ -3,7 +3,7 @@
     python apps/packaging/build_extension.py [--unpacked]
 
 Run apps/web/build_wasm.ps1 first; only the standard library is needed. Writes one store-ready zip for
-each to release, and with --unpacked also the folders ext-chrome and ext-firefox, to load while testing.
+each to apps/browser, and with --unpacked also the folders ext-chrome and ext-firefox, to load while testing.
 The same input gives the same zip, byte for byte. Nothing is uploaded.
 """
 import json
@@ -15,7 +15,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, "apps", "browser")
 NPM = os.path.join(ROOT, "apps", "web", "npm")
-OUT = os.path.join(ROOT, "release")
+OUT = SRC
 
 FILES = [
     "background.js", "content.js", "decoder.html", "decoder.js", "worker.js",
