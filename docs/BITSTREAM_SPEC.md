@@ -8,7 +8,7 @@ Every file has the extension **`.uwu`** (MIME type `image/x-uwu`), starts with `
 
 1. Section 1: the lossy codec
 2. Section 2: the lossless codec for 8-bit images
-3. Section 3: `LLJ3`, packed JPEG files
+3. Section 3: `LLJ4`, packed JPEG files
 4. Section 4: the `UWU1` container: still images, alpha, tiles, animation, preview, metadata
 5. Section 5: `UHB1`, the lossless codec for gray planes and for 9 to 16 bits per sample
 
@@ -357,7 +357,7 @@ channel its sign and low bits. The adaptive models of a step use only values fro
 NLMS filters are blended, and one of four adaptive tables expects the sample that followed the same surroundings
 earlier in the stripe.
 
-## 3. `LLJ3` — Lossless JPEG Repackaging Format
+## 3. `LLJ4` — Lossless JPEG Repackaging Format
 
 Reference files: `codec_jpeg_ll.cpp` (JPEG reading and writing), `codec_jpeg_ctx.hpp` (coefficient coder), `codec_jpeg_model.hpp` (trained tables).
 
@@ -367,7 +367,7 @@ Safety cap: `MAX_JPG_BYTES = 268435456` (256 MB).
 
 | Offset | Size | Type | Field | Description |
 | ---: | ---: | --- | --- | --- |
-| 0 | 4 | bytes | `magic` | `"LLJ3"` (`0x4C 0x4C 0x4A 0x33`) |
+| 0 | 4 | bytes | `magic` | `"LLJ4"` (`0x4C 0x4C 0x4A 0x34`) |
 | 4 | 1 | `u8` | `mode` | `0` = raw/aux fallback, `1` = DCT-domain recompressed, `2` = progressive (3.6) |
 
 - **`mode == 0`:** followed immediately by one `aux` stream holding the entire original JPEG byte sequence. Used for lossless/arithmetic JPEGs, malformed Huffman reconstructions, or whenever `mode == 1` is not smaller than `9 + len`.
@@ -416,7 +416,7 @@ The predictions use the quantization tables (`DQT`) of the stored JPEG header.
 
 **Sizes.** A size (absolute value) is one symbol of 16. Symbols 0 to 7 are the sizes 0 to 7. Symbols 8 to 15 start at 8, 12, 16, 24, 32, 64, 128 and 256 and have 2, 2, 3, 3, 5, 6, 7 and 16 low bits. The upper four low bits are one more symbol; the rest, and all 16 bits of symbol 15, are plain bits.
 
-**Probabilities.** A table holds the cumulative probabilities of 16 symbols, 16 bits each, and a count of its uses. A symbol's distribution is the rounded mean of up to four tables. For the inner coefficients they are picked by an estimate of the size: a weighted sum of the same coefficient in the neighbouring blocks (`OUTER`) and of the coefficients already coded in this block (`INNER`), together with the position and the number of non-zero values. After each symbol every table used moves towards it, by `1 / uses` at first and never less than `1 / 125`. New tables start from `PRIOR`.
+**Probabilities.** A table holds the cumulative probabilities of 16 symbols, 16 bits each, and a count of its uses. A symbol's distribution is the rounded mean of up to four tables. For the inner coefficients they are picked by an estimate of the size: a weighted sum of the same coefficient in the neighbouring blocks (`OUTER`) and of the coefficients already coded in this block (`INNER`), together with the position and the number of non-zero values. After each symbol every table used moves towards it, by `1 / uses` at first and never less than `1 / 125`. Tables do not start empty: `start_rows()` gives every row one of the 128 distributions in `START`, assigned by the run lengths in `START_RUNS`, and the number of uses it counts as. They were measured on 29 pictures in 6 versions each.
 
 **Signs.** Inner coefficients of the first component have plain sign bits. In the other components, up to zigzag position 44, a counter picked by the same coefficient in the components before is used. Signs of the first row, the first column and DC use counters picked by their prediction.
 
@@ -465,7 +465,7 @@ Chunks follow the header without gaps until the end of the file: `name[4]`, `u32
 | `ALPH` | 0 | one alpha payload (4.3). Missing = opaque |
 | `TILE` | 1 | tile grid (4.4) |
 | `ANIM`, `FRAM` | 2 | animation (4.5) |
-| `JPEG` | 3 | one `LLJ3` payload. It keeps the whole JPEG file, metadata included |
+| `JPEG` | 3 | one `LLJ4` payload. It keeps the whole JPEG file, metadata included |
 | `prev` | any | preview (4.6) |
 | `cicp` | any | 4 bytes as in ITU-T H.273 and PNG `cICP`: colour primaries, transfer (16 = PQ, 18 = HLG), matrix, full-range flag (0 or 1). The decoded samples are always gray or RGB; values are passed on, not applied |
 | `mdcv` | any | mastering display, 24 bytes, the fields of PNG `mDCV` in little-endian: `u16` x,y of red, green, blue, white in steps of 0.00002, then `u32` maximum and minimum luminance in 0.0001 cd/m² |
@@ -571,8 +571,8 @@ Programs that decode files the user did not choose to open (thumbnails, web page
 
 ## 7. Not Fully Written Out Here
 
-- The lossless photo and match models (2.4, 2.5), the screen body (2.6) and the contexts of `LLJ3` (3.4) are outlined; the C++ source gives the exact arithmetic.
-- `LLJ3`: the encoder writes at most 256 `nfix` entries, the decoder accepts up to 65535.
+- The lossless photo and match models (2.4, 2.5), the screen body (2.6) and the contexts of `LLJ4` (3.4) are outlined; the C++ source gives the exact arithmetic.
+- `LLJ4`: the encoder writes at most 256 `nfix` entries, the decoder accepts up to 65535.
 - Size order differs: the container and the lossy header store `(W, H)`, `LLF7` and `UHB1` store `(H, W)`.
 - `V6F4` uses IEEE-754 `double` arithmetic. Compilers must not merge multiply and add (`-ffp-contract=off`), or pixels can differ.
 

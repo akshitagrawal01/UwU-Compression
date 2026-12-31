@@ -114,16 +114,16 @@ struct Decoder {
     const uint8_t *p, *end, *raw_p, *begin;
     uint64_t value;
     uint32_t range = 65535;
-    int valid = 64, raw_shift = 0; // bits in value
+    int valid = 56, raw_shift = 0; // bits in value that come from before p
     Decoder(const uint8_t* d, size_t n) {
         data.resize(n + 2 * PAD);
         begin = data.data() + PAD;
         std::copy(d, d + n, data.begin() + ptrdiff_t(PAD));
         end = raw_p = begin + n;
         value = load_be(begin);
-        p = begin + 8;
+        p = begin + 7;
     }
-    void room(size_t) const { if (p > end + 16 || raw_p < begin) throw std::runtime_error("LLJ3: the data ends too early"); }
+    void room(size_t) const { if (p > end + 16 || raw_p < begin) throw std::runtime_error("LLJ4: the data ends too early"); }
     CODEC_JPEG_INLINE uint32_t at() const { return uint32_t(value >> 48); }
     CODEC_JPEG_INLINE void take(uint32_t from, uint32_t size) {
         const int d = std::countl_zero(size) - 16;
@@ -467,6 +467,38 @@ struct Edges {
     Counts n;
 };
 
+// The tables of a BlockCoder. A table has `colours` parts of `places` groups; all groups of a part start the same.
+struct TableSize { size_t rows, colours, places; };
+constexpr TableSize TABLE_SIZES[] = {
+    {2 * 64 * LEVELS, 2, 64}, {2 * 64 * LEVELS, 2, 64}, {3 * 64 * 16, 3, 64}, {3 * 64 * 8, 3, 64}, {4096, 1, 1}, {4096, 1, 1}, {4096, 1, 1},
+    {4096, 1, 1}, {2048, 1, 1}, {2048, 1, 1}, {32 * LEVELS, 2, 16}, {32 * 24 * 24, 2, 16}, {32 * LEVELS, 2, 2}, {32 * 8 * 24, 2, 16},
+    {4096, 2, 2}, {4096, 2, 2}, {4096, 2, 2}, {4096, 1, 1}, {4096, 1, 1}, {4096, 1, 1}, {4096, 1, 1}};
+
+inline const std::vector<Row>& start_rows() {
+    static const std::vector<Row> ROWS = [] {
+        std::vector<Row> v;
+        const uint8_t* run = START_RUNS;
+        int left = run[0] + 1;
+        for (const TableSize& t : TABLE_SIZES) {
+            const size_t group = t.rows / t.colours / t.places;
+            for (size_t c = 0; c < t.colours; ++c) {
+                const size_t first = v.size();
+                for (size_t i = 0; i < group; ++i) {
+                    if (!left) { run += 2; left = run[0] + 1; }
+                    --left;
+                    Row r;
+                    for (int j = 0; j < 15; ++j) r.v[j] = uint16_t(START[run[1]][j] * 256 + 128);
+                    r.v[15] = uint16_t(VISITS - START[run[1]][15]);
+                    v.push_back(r);
+                }
+                for (size_t i = group; i < group * t.places; ++i) v.push_back(Row(v[first + i % group]));
+            }
+        }
+        return v;
+    }();
+    return ROWS;
+}
+
 template <class Coder>
 class BlockCoder {
     static constexpr bool ENC = Coder::ENC;
@@ -496,34 +528,12 @@ class BlockCoder {
 public:
     // memory: only to save new allocations when several bands follow each other
     BlockCoder(Coder& c, std::vector<Row>& memory) : shared(c), rows(memory) {
-        size_t total = 0;
-        const auto take = [&](size_t n) { total += n; return total - n; };
-        const size_t at[] = {take(2 * 64 * LEVELS), take(2 * 64 * LEVELS), take(3 * 64 * 16), take(3 * 64 * 8),
-                             take(4096), take(4096), take(4096), take(4096), take(2048), take(2048),
-                             take(32 * LEVELS), take(32 * 24 * 24), take(32 * LEVELS), take(32 * 8 * 24),
-                             take(4096), take(4096), take(4096), take(4096), take(4096), take(4096), take(4096)};
-        Row flat;
-        for (int j = 0; j < 15; ++j) flat.v[j] = uint16_t(4096 * (j + 1));
-        flat.v[15] = VISITS;
-        rows.assign(total, flat);
+        rows = start_rows(); // a copy
         Row** const to[] = {&inner_place, &inner_count, &inner_block, &low_bits, &count_high[0], &count_high[1], &count_high[2], &count_high[3], &count_low[0], &count_low[1],
                             &edge[0], &edge[1], &edge[2], &edge[3], &edge_count[0], &edge_count[1], &edge_count[2], &dc[0], &dc[1], &dc[2], &dc[3]};
-        for (size_t i = 0; i < std::size(at); ++i) *to[i] = rows.data() + at[i];
-        const auto fill = [&](Row* table, size_t n, const auto& prior, int visits, const auto& which) { // which(i): the prior of row i
-            Row first[64];
-            const size_t kinds = std::size(prior);
-            for (size_t k = 0; k < kinds; ++k) {
-                for (int j = 0; j < 15; ++j) first[k].v[j] = uint16_t(prior[k][j] * 256 + 128);
-                first[k].v[15] = uint16_t(VISITS - visits);
-            }
-            for (size_t i = 0; i < n; ++i) table[i] = first[which(i)];
-        };
-        const auto by_level = [](size_t i) { return i % LEVELS; };
-        fill(inner_place, 2 * 64 * LEVELS, PRIOR[0], 20, by_level);
-        fill(inner_count, 2 * 64 * LEVELS, PRIOR[0], 20, by_level);
-        fill(edge[0], 32 * LEVELS, PRIOR[2], 20, by_level);
-        fill(edge[2], 32 * LEVELS, PRIOR[2], 20, by_level);
-        fill(inner_block, 3 * 64 * 16, PRIOR[1], 3, [](size_t i) { return i % 16; });
+        static_assert(std::size(to) == std::size(TABLE_SIZES));
+        size_t at = 0;
+        for (size_t i = 0; i < std::size(to); ++i) { *to[i] = rows.data() + at; at += TABLE_SIZES[i].rows; }
     }
 
     // Codes block rows [y0[c], y1[c]) of every plane. Nothing outside these rows is read.
@@ -623,7 +633,7 @@ private:
                     const int high = code_symbol(rc, th, n.inner >> 2), h = (high * 2 + cc) * 64;
                     Row* const tl[2] = {count_low[0] + h + mean, count_low[1] + h + nb.inner};
                     const int v = high * 4 + code_symbol(rc, tl, n.inner & 3);
-                    if (v > 49) throw std::runtime_error("LLJ3: bad count");
+                    if (v > 49) throw std::runtime_error("LLJ4: bad count");
                     n.inner = uint8_t(v);
                 }
 
@@ -632,7 +642,7 @@ private:
                 int value[52], found = 0, nlarge = 0;
                 const int many = log_step(n.inner, 15);
                 for (int j = 0, left = n.inner; left > 0; ++j) {
-                    if (j == 49) throw std::runtime_error("LLJ3: bad count");
+                    if (j == 49) throw std::runtime_error("LLJ4: bad count");
                     const Place& p = places[j];
                     const int o = outer[p.k], i = (p.w[0] * size[p.from[0]] + p.w[1] * size[p.from[1]] + p.w[2] * size[p.from[2]] + p.w[3] * size[p.from[3]] + p.w[4] * size[p.from[4]]) >> 4;
                     const int q = level(base[p.k] + o + i);
@@ -687,12 +697,12 @@ private:
                         Row* const te[3] = {edge_count[0] + s + (l * 8 + t) * 8 + expected, edge_count[1] + s + (c == 2 ? 512 : 0) + other * 8 + expected,
                                             edge_count[2] + s + many * 8 + expected + (dir ? 128 * (n.row > 3 ? 2 : 1) : 0)};
                         count = uint8_t(code_symbol(rc, te, count));
-                        if (count > 7) throw std::runtime_error("LLJ3: bad count");
+                        if (count > 7) throw std::runtime_error("LLJ4: bad count");
                     }
                     uint8_t steps[8];
                     found = nlarge = 0;
                     for (int i = 1, left = count; left > 0; ++i) {
-                        if (i == 8) throw std::runtime_error("LLJ3: bad count");
+                        if (i == 8) throw std::runtime_error("LLJ4: bad count");
                         const int r = i * st, k = zigzag_of[r], place = d * 8 + i;
                         const int near = base[k] + outer[k] + ((next_w[dir][i] * size[r + (dir ? 1 : 8)]) >> 4), q = level(near + ((pred_size[i] * pred_w[dir][i]) >> 10));
                         steps[i] = uint8_t(log_step(quarters[i], 31));
@@ -741,7 +751,7 @@ private:
                                         dc[3] + s + (c == 2 ? 1024 : 0) + log_step(std::abs(cb), 15) * 32 + qs};
                     int diff = ENC ? z[0] - pred : 0;
                     const int size0 = std::abs(diff);
-                    if (ENC && size0 > 65535) throw std::runtime_error("LLJ3: value out of range");
+                    if (ENC && size0 > 65535) throw std::runtime_error("LLJ4: value out of range");
                     int v = code_symbol(rc, td, ENC ? symbol(size0) : 0);
                     if (v) {
                         if (v >= 8) v = with_low_bits(rc, v, size0, c * 64);
@@ -749,7 +759,7 @@ private:
                     }
                     if constexpr (!ENC) {
                         diff = v;
-                        if (pred + diff < -32768 || pred + diff > 32767) throw std::runtime_error("LLJ3: bad value");
+                        if (pred + diff < -32768 || pred + diff > 32767) throw std::runtime_error("LLJ4: bad value");
                         z[0] = int16_t(pred + diff);
                     }
                     dc_left = dc_above[size_t(bx)] = diff;

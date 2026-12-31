@@ -19,7 +19,7 @@
 namespace codec_jpeg_ll {
 namespace {
 
-constexpr uint8_t MAGIC[4] = {'L', 'L', 'J', '3'};
+constexpr uint8_t MAGIC[4] = {'L', 'L', 'J', '4'};
 
 inline void put_u32(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(uint8_t(v & 0xFF));
@@ -114,7 +114,7 @@ struct SafeRCDec {
 
     inline uint8_t next_byte() {
         if (ptr < end) return *ptr++;
-        if (++eof_reads > 32) throw std::runtime_error("LLJ3 range coder EOF overrun");
+        if (++eof_reads > 32) throw std::runtime_error("LLJ4 range coder EOF overrun");
         return 0;
     }
 
@@ -253,23 +253,23 @@ void compress_aux(const uint8_t* data, uint32_t len, std::vector<uint8_t>& out) 
 }
 
 void decompress_aux(const uint8_t*& p, const uint8_t* end, std::vector<uint8_t>& out) {
-    if (end - p < 4) throw std::runtime_error("LLJ3 truncated aux header");
+    if (end - p < 4) throw std::runtime_error("LLJ4 truncated aux header");
     uint32_t raw_len = get_u32(p); p += 4;
-    if (raw_len > MAX_JPG_BYTES) throw std::runtime_error("LLJ3 aux size out of range");
+    if (raw_len > MAX_JPG_BYTES) throw std::runtime_error("LLJ4 aux size out of range");
     out.clear();
     if (raw_len == 0) return;
-    if (end - p < 1) throw std::runtime_error("LLJ3 truncated aux mode");
+    if (end - p < 1) throw std::runtime_error("LLJ4 truncated aux mode");
     uint8_t flag = *p++;
     if (flag == 0) {
-        if (size_t(end - p) < raw_len) throw std::runtime_error("LLJ3 truncated raw aux");
+        if (size_t(end - p) < raw_len) throw std::runtime_error("LLJ4 truncated raw aux");
         out.assign(p, p + raw_len);
         p += raw_len;
         return;
     }
-    if (flag != 1 || end - p < 4) throw std::runtime_error("LLJ3 invalid aux mode");
+    if (flag != 1 || end - p < 4) throw std::runtime_error("LLJ4 invalid aux mode");
     uint32_t rc_len = get_u32(p); p += 4;
-    if (rc_len == 0) throw std::runtime_error("LLJ3 empty compressed aux");
-    if (size_t(end - p) < rc_len) throw std::runtime_error("LLJ3 truncated compressed aux");
+    if (rc_len == 0) throw std::runtime_error("LLJ4 empty compressed aux");
+    if (size_t(end - p) < rc_len) throw std::runtime_error("LLJ4 truncated compressed aux");
 
     SafeRCDec rc;
     rc.init(p, rc_len);
@@ -301,12 +301,12 @@ void decompress_aux(const uint8_t*& p, const uint8_t* end, std::vector<uint8_t>&
             int nb = 0;
             while (rc.dec_bit(m_runlen[std::min(nb, 31)]) == 1) {
                 ++nb;
-                if (nb > 22) throw std::runtime_error("LLJ3 invalid aux run length");
+                if (nb > 22) throw std::runtime_error("LLJ4 invalid aux run length");
             }
             uint32_t rem = (nb > 0) ? rc.dec_bypass_bits(nb) : 0;
             uint32_t rr = ((1U << nb) | rem) - 1U;
             uint32_t r = rr + 6;
-            if (out.size() + r > raw_len) throw std::runtime_error("LLJ3 aux run overrun");
+            if (out.size() + r > raw_len) throw std::runtime_error("LLJ4 aux run overrun");
             out.insert(out.end(), r, val);
             prev = val;
         }
@@ -1155,20 +1155,20 @@ void put_bands(const Bands& parts, std::vector<uint8_t>& out) {
 // Decodes all bands. With rebuild, only the bands at work are in memory, and it gets each of them on the same thread;
 // otherwise everything goes to jp.coefs.
 void decode_dct_stream(const uint8_t*& p, const uint8_t* end, const uint8_t* headers, size_t headers_len, ParsedJpg& jp, std::unique_ptr<Rebuild>* rebuild) {
-    if (jp.nf != 1 && jp.nf != 3) throw std::runtime_error("LLJ3: bad number of components");
-    if (p >= end) throw std::runtime_error("LLJ3: the data ends too early");
+    if (jp.nf != 1 && jp.nf != 3) throw std::runtime_error("LLJ4: bad number of components");
+    if (p >= end) throw std::runtime_error("LLJ4: the data ends too early");
     const int bands = *p++;
-    if (bands < 1 || bands > MAX_BANDS || bands > jp.mcu_h || end - p < bands * 4) throw std::runtime_error("LLJ3: bad band count");
+    if (bands < 1 || bands > MAX_BANDS || bands > jp.mcu_h || end - p < bands * 4) throw std::runtime_error("LLJ4: bad band count");
     std::vector<std::pair<const uint8_t*, size_t>> parts;
     const uint8_t* at = p + bands * 4;
     for (int i = 0; i < bands; ++i, p += 4) {
         const uint32_t n = get_u32(p);
-        if (n == 0 || n > size_t(end - at)) throw std::runtime_error("LLJ3: the data ends too early");
+        if (n == 0 || n > size_t(end - at)) throw std::runtime_error("LLJ4: the data ends too early");
         parts.emplace_back(at, n);
         at += n;
     }
     p = at;
-    for (int c = 0; c < jp.nf; ++c) if (jp.comp[c].bw <= 0 || jp.comp[c].bh <= 0) throw std::runtime_error("LLJ3: bad component size");
+    for (int c = 0; c < jp.nf; ++c) if (jp.comp[c].bw <= 0 || jp.comp[c].bh <= 0) throw std::runtime_error("LLJ4: bad component size");
     if (rebuild) *rebuild = std::make_unique<Rebuild>(jp, bands);
     const bool separate = rebuild && (*rebuild)->separate();
     if (!separate) for (int c = 0; c < jp.nf; ++c) jp.coefs[c].clear_to(size_t(jp.comp[c].bh) * size_t(jp.comp[c].bw));
@@ -1255,7 +1255,7 @@ bool code_while_reading(const uint8_t* data, ParsedJpg& jp, Bands& parts, std::v
 }
 
 // ============================================================================
-// 5. Progressive JPEG (SOF2) Engine (ITU-T T.81 Annex G) — LLJ3 mode=2
+// 5. Progressive JPEG (SOF2) Engine (ITU-T T.81 Annex G) — LLJ4 mode=2
 // ============================================================================
 constexpr size_t MAX_PROG_SCANS = 64;
 constexpr size_t MAX_PROG_FIXES_PER_SCAN = 4096;
@@ -2202,8 +2202,8 @@ std::vector<uint8_t> encode(const uint8_t* jpg_data, size_t len, Stats* out_stat
 }
 
 std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
-    if (!blob || len < 9) throw std::runtime_error("LLJ3 blob too short");
-    if (std::memcmp(blob, MAGIC, 4) != 0) throw std::runtime_error("Not an LLJ3 stream");
+    if (!blob || len < 9) throw std::runtime_error("LLJ4 blob too short");
+    if (std::memcmp(blob, MAGIC, 4) != 0) throw std::runtime_error("Not an LLJ4 stream");
     const uint8_t* p = blob + 4;
     const uint8_t* end = blob + len;
     uint8_t mode = *p++;
@@ -2214,12 +2214,12 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
         return raw;
     }
     if (mode == 2) {
-        if (end - p < 10) throw std::runtime_error("LLJ3 truncated mode=2 header");
+        if (end - p < 10) throw std::runtime_error("LLJ4 truncated mode=2 header");
         uint16_t num_scans = get_u16(p); p += 2;
         uint64_t pad_ones_mask = uint64_t(get_u32(p)); p += 4;
         pad_ones_mask |= (uint64_t(get_u32(p)) << 32); p += 4;
         if (num_scans == 0 || num_scans > MAX_PROG_SCANS) {
-            throw std::runtime_error("LLJ3 invalid progressive scan count");
+            throw std::runtime_error("LLJ4 invalid progressive scan count");
         }
 
         std::vector<uint8_t> non_ecs;
@@ -2231,17 +2231,17 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
         size_t total_pre = 0;
         size_t total_fixes = 0;
         for (uint16_t s = 0; s < num_scans; ++s) {
-            if (end - p < 6) throw std::runtime_error("LLJ3 truncated progressive scan meta");
+            if (end - p < 6) throw std::runtime_error("LLJ4 truncated progressive scan meta");
             uint32_t plen = get_u32(p); p += 4;
             uint16_t nfix = get_u16(p); p += 2;
             if (nfix > MAX_PROG_FIXES_PER_SCAN || total_fixes + nfix > MAX_PROG_FIXES_TOTAL) {
-                throw std::runtime_error("LLJ3 progressive fixup count out of bounds");
+                throw std::runtime_error("LLJ4 progressive fixup count out of bounds");
             }
             if (size_t(end - p) < size_t(nfix) * 5) {
-                throw std::runtime_error("LLJ3 truncated progressive fixup entries");
+                throw std::runtime_error("LLJ4 truncated progressive fixup entries");
             }
             if (plen > non_ecs.size() - total_pre) {
-                throw std::runtime_error("LLJ3 progressive prefix length out of bounds");
+                throw std::runtime_error("LLJ4 progressive prefix length out of bounds");
             }
             pre_lens[s] = plen;
             total_pre += plen;
@@ -2252,9 +2252,9 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
                 scan_fixes[s].emplace_back(off, val);
             }
             total_fixes += nfix;
-            if (end - p < 2) throw std::runtime_error("LLJ3 truncated progressive scan meta");
+            if (end - p < 2) throw std::runtime_error("LLJ4 truncated progressive scan meta");
             const uint16_t nbreaks = get_u16(p); p += 2;
-            if (size_t(end - p) < size_t(nbreaks) * 4) throw std::runtime_error("LLJ3 truncated progressive runs");
+            if (size_t(end - p) < size_t(nbreaks) * 4) throw std::runtime_error("LLJ4 truncated progressive runs");
             for (uint16_t i = 0; i < nbreaks; ++i, p += 4) scan_breaks[s].push_back(get_u32(p));
         }
 
@@ -2275,47 +2275,47 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
             size_t pos = p_start;
             if (s == 0) {
                 if (p_end - p_start < 4 || non_ecs[pos] != 0xFF || non_ecs[pos + 1] != 0xD8) {
-                    throw std::runtime_error("LLJ3 corrupt progressive SOI");
+                    throw std::runtime_error("LLJ4 corrupt progressive SOI");
                 }
                 pos += 2;
             }
             bool seen_sos = false;
             while (pos + 1 < p_end) {
-                if (non_ecs[pos] != 0xFF) throw std::runtime_error("LLJ3 corrupt progressive marker sync");
+                if (non_ecs[pos] != 0xFF) throw std::runtime_error("LLJ4 corrupt progressive marker sync");
                 while (pos < p_end && non_ecs[pos] == 0xFF) ++pos;
-                if (pos >= p_end) throw std::runtime_error("LLJ3 truncated progressive marker");
+                if (pos >= p_end) throw std::runtime_error("LLJ4 truncated progressive marker");
                 uint8_t m = non_ecs[pos++];
                 if (m == 0x00 || m == 0xD8 || m == 0xD9 || (m >= 0xD0 && m <= 0xD7)) {
-                    throw std::runtime_error("LLJ3 unexpected marker in progressive prefix");
+                    throw std::runtime_error("LLJ4 unexpected marker in progressive prefix");
                 }
-                if (pos + 2 > p_end) throw std::runtime_error("LLJ3 truncated progressive segment length");
+                if (pos + 2 > p_end) throw std::runtime_error("LLJ4 truncated progressive segment length");
                 uint16_t L = (uint16_t(non_ecs[pos]) << 8) | non_ecs[pos + 1];
-                if (L < 2 || pos + L > p_end) throw std::runtime_error("LLJ3 invalid progressive segment length");
+                if (L < 2 || pos + L > p_end) throw std::runtime_error("LLJ4 invalid progressive segment length");
                 const uint8_t* seg = non_ecs.data() + pos + 2;
                 size_t slen = L - 2;
 
                 if (m == 0xC2) {
                     if (seen_sof || !parse_sof_segment(seg, slen, m, pj.base)) {
-                        throw std::runtime_error("LLJ3 invalid SOF2 header");
+                        throw std::runtime_error("LLJ4 invalid SOF2 header");
                     }
                     seen_sof = true;
                 } else if (m == 0xDD) {
-                    if (slen != 2) throw std::runtime_error("LLJ3 corrupt progressive DRI");
+                    if (slen != 2) throw std::runtime_error("LLJ4 corrupt progressive DRI");
                     cur_ri = (uint16_t(seg[0]) << 8) | seg[1];
                 } else if (m == 0xC4) {
                     size_t off = 0;
                     while (off < slen) {
-                        if (off + 17 > slen) throw std::runtime_error("LLJ3 corrupt progressive DHT");
+                        if (off + 17 > slen) throw std::runtime_error("LLJ4 corrupt progressive DHT");
                         uint8_t info = seg[off++];
                         int tc = info >> 4, th = info & 0xF;
-                        if (tc > 1 || th > 3) throw std::runtime_error("LLJ3 invalid progressive DHT index");
+                        if (tc > 1 || th > 3) throw std::runtime_error("LLJ4 invalid progressive DHT index");
                         uint8_t bits[17]{};
                         int nvals = 0;
                         for (int l = 1; l <= 16; ++l) { bits[l] = seg[off++]; nvals += bits[l]; }
-                        if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ3 corrupt progressive DHT body");
-                        if (pj.huff_pool.size() >= 256) throw std::runtime_error("LLJ3 too many progressive DHT tables");
+                        if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ4 corrupt progressive DHT body");
+                        if (pj.huff_pool.size() >= 256) throw std::runtime_error("LLJ4 too many progressive DHT tables");
                         HuffTable ht;
-                        if (!ht.build(bits, seg + off, nvals)) throw std::runtime_error("LLJ3 invalid progressive Huffman table");
+                        if (!ht.build(bits, seg + off, nvals)) throw std::runtime_error("LLJ4 invalid progressive Huffman table");
                         int idx = int(pj.huff_pool.size());
                         pj.huff_pool.push_back(ht);
                         if (tc == 0) cur_dc_id[th] = idx;
@@ -2323,10 +2323,10 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
                         off += nvals;
                     }
                 } else if (m == 0xDA) {
-                    if (!seen_sof || pos + L != p_end) throw std::runtime_error("LLJ3 invalid progressive SOS boundary");
+                    if (!seen_sof || pos + L != p_end) throw std::runtime_error("LLJ4 invalid progressive SOS boundary");
                     ProgScan sc;
                     if (!validate_prog_scan_header(pj, seg, slen, cur_dc_id, cur_ac_id, cur_ri, sc)) {
-                        throw std::runtime_error("LLJ3 invalid progressive SOS header");
+                        throw std::runtime_error("LLJ4 invalid progressive SOS header");
                     }
                     sc.pre_start = p_start;
                     sc.pre_end = p_end;
@@ -2338,10 +2338,10 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
                 }
                 pos += L;
             }
-            if (!seen_sos) throw std::runtime_error("LLJ3 missing progressive SOS in prefix");
+            if (!seen_sos) throw std::runtime_error("LLJ4 missing progressive SOS in prefix");
         }
         if (!seen_sof || pj.scans.size() != num_scans) {
-            throw std::runtime_error("LLJ3 incomplete progressive header");
+            throw std::runtime_error("LLJ4 incomplete progressive header");
         }
 
         decode_dct_stream(p, end, non_ecs.data(), non_ecs.size(), pj.base, nullptr);
@@ -2350,38 +2350,38 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
 
         size_t tail_len = non_ecs.size() - total_pre;
         std::vector<uint8_t> jpg;
-        if (non_ecs.size() > MAX_JPG_BYTES) throw std::runtime_error("LLJ3 output exceeds 256MB limit");
+        if (non_ecs.size() > MAX_JPG_BYTES) throw std::runtime_error("LLJ4 output exceeds 256MB limit");
         jpg.reserve(non_ecs.size() + tail_len + 64);
 
         for (uint16_t s = 0; s < num_scans; ++s) {
             const auto& sc = pj.scans[s];
             jpg.insert(jpg.end(), non_ecs.begin() + ptrdiff_t(sc.pre_start), non_ecs.begin() + ptrdiff_t(sc.pre_end));
             auto& ecs = scan_data[s];
-            if (ecs.empty()) throw std::runtime_error("LLJ3 failed progressive ECS reconstruction");
+            if (ecs.empty()) throw std::runtime_error("LLJ4 failed progressive ECS reconstruction");
             for (const auto& fx : scan_fixes[s]) {
-                if (fx.first >= ecs.size()) throw std::runtime_error("LLJ3 progressive fixup out of bounds");
+                if (fx.first >= ecs.size()) throw std::runtime_error("LLJ4 progressive fixup out of bounds");
                 ecs[fx.first] = fx.second;
             }
             if (jpg.size() > MAX_JPG_BYTES - ecs.size()) {
-                throw std::runtime_error("LLJ3 output exceeds 256MB limit");
+                throw std::runtime_error("LLJ4 output exceeds 256MB limit");
             }
             jpg.insert(jpg.end(), ecs.begin(), ecs.end());
         }
         if (jpg.size() > MAX_JPG_BYTES - tail_len) {
-            throw std::runtime_error("LLJ3 output exceeds 256MB limit");
+            throw std::runtime_error("LLJ4 output exceeds 256MB limit");
         }
         jpg.insert(jpg.end(), non_ecs.begin() + ptrdiff_t(total_pre), non_ecs.end());
         return jpg;
     }
-    if (mode != 1) throw std::runtime_error("Unsupported LLJ3 mode");
+    if (mode != 1) throw std::runtime_error("Unsupported LLJ4 mode");
 
     std::vector<uint8_t> hdr, tail;
     decompress_aux(p, end, hdr);
     decompress_aux(p, end, tail);
 
-    if (end - p < 2) throw std::runtime_error("LLJ3 truncated fixups");
+    if (end - p < 2) throw std::runtime_error("LLJ4 truncated fixups");
     uint16_t nfix = get_u16(p); p += 2;
-    if (size_t(end - p) < size_t(nfix) * 5) throw std::runtime_error("LLJ3 truncated fixup entries");
+    if (size_t(end - p) < size_t(nfix) * 5) throw std::runtime_error("LLJ4 truncated fixup entries");
     std::vector<std::pair<uint32_t, uint8_t>> fixes;
     fixes.reserve(nfix);
     for (uint16_t i = 0; i < nfix; ++i) {
@@ -2393,7 +2393,7 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
     // Re-parse header markers (SOF0/1, DHT, DRI, SOS) cleanly using hdr
     ParsedJpg jp;
     // Construct pseudo [hdr + dummy] to parse header metadata cleanly up to ecs_start
-    if (hdr.size() < 4 || hdr[0] != 0xFF || hdr[1] != 0xD8) throw std::runtime_error("LLJ3 corrupt JPEG header");
+    if (hdr.size() < 4 || hdr[0] != 0xFF || hdr[1] != 0xD8) throw std::runtime_error("LLJ4 corrupt JPEG header");
     size_t pos = 2;
     bool seen_sof = false, seen_sos = false;
     while (pos + 1 < hdr.size()) {
@@ -2404,26 +2404,26 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
         if (m == 0x00 || m == 0xD8 || (m >= 0xD0 && m <= 0xD7)) continue;
         if (pos + 2 > hdr.size()) break;
         uint16_t L = (uint16_t(hdr[pos]) << 8) | hdr[pos + 1];
-        if (L < 2 || pos + L > hdr.size()) throw std::runtime_error("LLJ3 corrupt header marker");
+        if (L < 2 || pos + L > hdr.size()) throw std::runtime_error("LLJ4 corrupt header marker");
         const uint8_t* seg = hdr.data() + pos + 2;
         size_t slen = L - 2;
         if (m == 0xC0 || m == 0xC1) {
-            if (seen_sof || slen < 6) throw std::runtime_error("LLJ3 corrupt SOF header");
+            if (seen_sof || slen < 6) throw std::runtime_error("LLJ4 corrupt SOF header");
             int prec = seg[0];
             int H = (int(seg[1]) << 8) | seg[2];
             int W = (int(seg[3]) << 8) | seg[4];
             int nf = seg[5];
             if (prec != 8 || H <= 0 || W <= 0 || (nf != 1 && nf != 3)) {
-                throw std::runtime_error("LLJ3 invalid SOF parameters");
+                throw std::runtime_error("LLJ4 invalid SOF parameters");
             }
-            if (slen != size_t(6 + 3 * nf)) throw std::runtime_error("LLJ3 invalid SOF length");
+            if (slen != size_t(6 + 3 * nf)) throw std::runtime_error("LLJ4 invalid SOF length");
             jp.sof_marker = m; jp.H = H; jp.W = W; jp.nf = nf;
             jp.max_hs = 1; jp.max_vs = 1;
             for (int c = 0; c < nf; ++c) {
                 uint8_t hv = seg[6 + 3 * c + 1];
                 int hs = hv >> 4, vs = hv & 0xF;
                 if (hs < 1 || hs > 4 || vs < 1 || vs > 4) {
-                    throw std::runtime_error("LLJ3 invalid SOF sampling factor");
+                    throw std::runtime_error("LLJ4 invalid SOF sampling factor");
                 }
                 jp.comp[c].id = seg[6 + 3 * c];
                 jp.comp[c].hs = uint8_t(hs); jp.comp[c].vs = uint8_t(vs);
@@ -2439,39 +2439,39 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
                 total_blks += uint64_t(jp.comp[c].bw) * uint64_t(jp.comp[c].bh);
             }
             if (total_blks == 0 || total_blks > MAX_BLOCKS) {
-                throw std::runtime_error("LLJ3 SOF block count out of bounds");
+                throw std::runtime_error("LLJ4 SOF block count out of bounds");
             }
             seen_sof = true;
         } else if (m == 0xDD) {
-            if (slen != 2) throw std::runtime_error("LLJ3 corrupt DRI header");
+            if (slen != 2) throw std::runtime_error("LLJ4 corrupt DRI header");
             jp.restart_interval = (uint16_t(seg[0]) << 8) | seg[1];
         } else if (m == 0xC4) {
             size_t off = 0;
             while (off < slen) {
-                if (off + 17 > slen) throw std::runtime_error("LLJ3 corrupt DHT header");
+                if (off + 17 > slen) throw std::runtime_error("LLJ4 corrupt DHT header");
                 uint8_t info = seg[off++];
                 int tc = info >> 4, th = info & 0xF;
-                if (tc > 1 || th > 3) throw std::runtime_error("LLJ3 invalid DHT index");
+                if (tc > 1 || th > 3) throw std::runtime_error("LLJ4 invalid DHT index");
                 uint8_t bits[17]{};
                 int nvals = 0;
                 for (int l = 1; l <= 16; ++l) { bits[l] = seg[off++]; nvals += bits[l]; }
-                if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ3 corrupt DHT body");
+                if (nvals > 256 || off + nvals > slen) throw std::runtime_error("LLJ4 corrupt DHT body");
                 if (tc == 0) {
-                    if (!jp.dc_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ3 invalid DC Huffman table");
+                    if (!jp.dc_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ4 invalid DC Huffman table");
                 } else {
-                    if (!jp.ac_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ3 invalid AC Huffman table");
+                    if (!jp.ac_tab[th].build(bits, seg + off, nvals)) throw std::runtime_error("LLJ4 invalid AC Huffman table");
                 }
                 off += nvals;
             }
         } else if (m == 0xDA) {
-            if (!seen_sof || slen < 4) throw std::runtime_error("LLJ3 corrupt SOS header");
+            if (!seen_sof || slen < 4) throw std::runtime_error("LLJ4 corrupt SOS header");
             int ns = seg[0];
-            if (ns != jp.nf || slen != size_t(4 + 2 * ns)) throw std::runtime_error("LLJ3 invalid SOS length");
+            if (ns != jp.nf || slen != size_t(4 + 2 * ns)) throw std::runtime_error("LLJ4 invalid SOS length");
             for (int c = 0; c < ns; ++c) {
                 uint8_t tdta = seg[1 + 2 * c + 1];
                 int td = tdta >> 4, ta = tdta & 0xF;
                 if (td > 3 || ta > 3 || !jp.dc_tab[td].valid || !jp.ac_tab[ta].valid) {
-                    throw std::runtime_error("LLJ3 invalid SOS Huffman table index");
+                    throw std::runtime_error("LLJ4 invalid SOS Huffman table index");
                 }
                 jp.comp[c].td = uint8_t(td);
                 jp.comp[c].ta = uint8_t(ta);
@@ -2481,15 +2481,15 @@ std::vector<uint8_t> decode(const uint8_t* blob, size_t len) {
         }
         pos += L;
     }
-    if (!seen_sof || !seen_sos) throw std::runtime_error("LLJ3 missing SOF/SOS in header");
+    if (!seen_sof || !seen_sos) throw std::runtime_error("LLJ4 missing SOF/SOS in header");
 
     jp.ecs_end = len * 5 / 4; // a guess, only used to reserve memory
     std::unique_ptr<Rebuild> rebuild;
     decode_dct_stream(p, end, hdr.data(), hdr.size(), jp, &rebuild);
     auto ecs = rebuild->finish();
-    if (ecs.empty()) throw std::runtime_error("LLJ3 failed ECS Huffman reconstruction");
+    if (ecs.empty()) throw std::runtime_error("LLJ4 failed ECS Huffman reconstruction");
     for (const auto& fx : fixes) {
-        if (fx.first >= ecs.size()) throw std::runtime_error("LLJ3 fixup out of bounds");
+        if (fx.first >= ecs.size()) throw std::runtime_error("LLJ4 fixup out of bounds");
         ecs[fx.first] = fx.second;
     }
 

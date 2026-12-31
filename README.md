@@ -14,7 +14,7 @@
 | :--- | :--- | :--- |
 | **Lossless** | On 30 everyday photos: 21% smaller than JPEG XL and 32% smaller than WebP at their default settings, and about 9 times faster to save. The gain is large for photos that were once JPEGs and small for others | WebP opens about 1.5 times faster; JPEG XL and WebP are supported by many programs |
 | **Lossy** | Smaller than AVIF (speed 4, default settings) at equal quality: about 10–15% by `SSIMULACRA2`, 0–8% by most other metrics | AVIF tuned for `SSIM` or `PSNR` is 12–17% smaller at equal `PSNR-Y`; browsers open AVIF directly |
-| **JPEG packing** | Makes existing `.jpg` files about 21% smaller and gives back exactly the same bytes; faster than Lepton in total on 24 test files | Lepton and JPEG XL are supported by more programs |
+| **JPEG packing** | Makes existing `.jpg` files about 21% smaller and gives back exactly the same bytes; about as small as Lepton and faster in total on 49 test files | Lepton and JPEG XL are supported by more programs |
 
 This is a young, single-author project. No browser or phone opens `.uwu` by itself, and the lossy mode needs a patent review before commercial use. **Keep your originals.**
 
@@ -82,7 +82,7 @@ Every file starts with `UWU1` and named chunks. The image data is one of these:
 | **Lossless, 8-bit colour** | `LLF7` | Blended predictors that learn while coding, 16 rows at once, adaptive models with a fast rANS coder; the original colour values of pictures that were once JPEGs; a separate screen mode with palette, colour cache and 2-D matching |
 | **Lossless, gray and 9–16 bits** | `UHB1` | Learned prediction and mixed adaptive models; HDR colour information (PQ, HLG) is kept |
 | **Lossy** | `V6F4` | Blocks from 64×64 to 4×4, 35 intra modes, chroma from luma, texture-aware quantization, two clean-up filters |
-| **Packed JPEG** | `LLJ3` | Re-codes the JPEG's own numbers with predictions from the neighbouring blocks and adaptive tables, baseline and progressive |
+| **Packed JPEG** | `LLJ4` | Re-codes the JPEG's own numbers with predictions from the neighbouring blocks and adaptive tables that start with statistics learnt in advance, baseline and progressive |
 
 The container adds transparency (always exact), animation, tiles, a small preview, and ICC, EXIF, XMP and HDR data. The full format is in [docs/BITSTREAM_SPEC.md](docs/BITSTREAM_SPEC.md). Example files are in [samples_uwu/](samples_uwu/).
 
@@ -178,15 +178,34 @@ The size comparison above was made before the last speed-up of the lossy encoder
 
 25 JPEG files (10 camera photos of 10 to 18 MB, 15 smaller pictures), 4 cores, one run per codec:
 
-| | UwU `LLJ3` | Lepton | JPEG XL (`cjxl -j 1 -e 7`) |
+| | UwU `LLJ4` | Lepton | JPEG XL (`cjxl -j 1 -e 7`) |
 | :--- | :---: | :---: | :---: |
 | Files it can pack | **25** | 24 | **25** |
-| Space saved, 24 files that all three can pack | **`20.9%`** | `20.0%` | `18.4%` |
-| Packing those 24 files, seconds | **`5.96`** | `7.34` | `13.76` |
-| Unpacking those 24 files, seconds | **`5.02`** | `6.36` | `6.60` |
+| Space saved, 24 files that all three can pack | **`21.1%`** | `20.0%` | `18.4%` |
+| Packing those 24 files, seconds | **`6.36`** | `7.62` | `14.11` |
+| Unpacking those 24 files, seconds | **`5.48`** | `6.64` | `6.72` |
 | Same bytes back | 25 of 25 | 24 of 24 | 25 of 25 |
 
-Our file is smaller than Lepton's for 19 of the 24 files and larger for 5; the worst case is a 30 KB screenshot, 23% larger. In a second test with 7 alternating runs we were faster than Lepton on 21 of 24 files when packing and on 18 of 24 when unpacking (16% and 15% less time in total). JPEG XL ran as a separate program including reading and writing files, the other two as libraries in memory, so its times are a little too high. An earlier version of our coder was tuned with two of the 25 photos.
+Our file is smaller than Lepton's for 20 of the 24 files; the worst case is a 30 KB screenshot, 26% larger. The other programs on the PC used about a quarter of the processor during the test, so treat the times as approximate.
+
+**25 everyday JPEGs** (private, so nobody else can repeat this; 13 phone and 3 camera photos, 6 sent by WhatsApp, 3 others). Not used for tuning:
+
+| | UwU `LLJ4` | Lepton |
+| :--- | :---: | :---: |
+| Space saved, total | `23.8%` | **`23.9%`** |
+| Space saved, average of the files | **`22.9%`** | `22.5%` |
+| Smaller file on | **15 of 25** | 10 of 25 |
+
+So the sizes are equal in practice: Lepton is slightly better on phone photos, we are better on small and re-saved ones. JPEG XL saved `21.0%` against our `23.8%` on the 20 files it accepted with our command.
+
+**Speed against Lepton**, both as libraries in memory, 7 alternating runs, median, sum of the files:
+
+| | Packing | Unpacking | We are faster on |
+| :--- | :---: | :---: | :---: |
+| 24 public files | **20% less time** | **9% less time** | 17 and 20 of 24 |
+| 25 everyday files | **17% less time** | **18% less time** | 20 and 23 of 25 |
+
+In the first table JPEG XL ran as a separate program including reading and writing files, so its times are a little too high. An earlier version of our coder was tuned with two of the 25 public photos.
 
 ---
 

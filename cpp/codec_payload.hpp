@@ -14,7 +14,7 @@ inline Kind kind(const uint8_t* p, size_t n) {
         {"V6F4", Kind::V6},
         {"LLF7", Kind::LL},
         {"UHB1", Kind::HBD},
-        {"LLJ3", Kind::Jpeg},
+        {"LLJ4", Kind::Jpeg},
     };
     if (p && n >= 4) for (const auto& t : TABLE) if (std::memcmp(p, t.magic, 4) == 0) return t.k;
     return Kind::Unknown;
