@@ -40,7 +40,7 @@ jobs:
           cmake --build build
           cp build/codec_native.* build/codec_cli cpp/
       - name: Same pixels and same files as every other platform
-        run: python packaging/golden.py
+        run: python apps/packaging/golden.py
       - name: Round trips and fuzzing
         run: python test_cpp.py --fuzz ${{ matrix.fuzz }}
 
@@ -63,25 +63,25 @@ jobs:
       - name: Build
         shell: pwsh
         run: ./cpp/build.ps1
-      - run: python packaging/golden.py
+      - run: python apps/packaging/golden.py
       - run: python test_cpp.py --fuzz 50
       - name: Wheel
         shell: pwsh
         run: |
           $env:PATH = "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;$env:PATH"
           $env:CXX = "g++"; $env:CC = "gcc"; $env:CMAKE_GENERATOR = "Ninja"
-          python -m build --outdir packaging/out
+          python -m build --outdir release
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m venv wheel_test
-          wheel_test\Scripts\python -m pip install (Get-Item packaging\out\*.whl).FullName pillow
-          wheel_test\Scripts\python packaging\python\test_wheel.py
+          wheel_test\Scripts\python -m pip install (Get-Item release\*.whl).FullName pillow
+          wheel_test\Scripts\python apps\python\test_wheel.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-windows
           path: |
-            packaging/out/*.whl
-            packaging/out/*.tar.gz
+            release/*.whl
+            release/*.tar.gz
           if-no-files-found: error
 
   wheels:
@@ -97,11 +97,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install cibuildwheel
-      - run: python -m cibuildwheel --output-dir packaging/out
+      - run: python -m cibuildwheel --output-dir release
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.os }}
-          path: packaging/out/*.whl
+          path: release/*.whl
           if-no-files-found: error
 
   web:
@@ -120,25 +120,25 @@ jobs:
           echo "$RUNNER_TEMP/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
       - name: Build
         shell: pwsh
-        run: ./wasm/build_wasm.ps1
+        run: ./apps/web/build_wasm.ps1
       - name: Test the package (same pixels as the native decoder)
-        working-directory: wasm/npm
+        working-directory: apps/web/npm
         run: npm test
       - name: Browser extension
         run: |
-          python3 packaging/build_extension.py
-          npx --yes web-ext@10 lint --self-hosted --warnings-as-errors --source-dir packaging/out/ext-firefox
-          (cd wasm/npm && npm pack --pack-destination ../../packaging/out)
+          python3 apps/packaging/build_extension.py --unpacked
+          npx --yes web-ext@10 lint --self-hosted --warnings-as-errors --source-dir release/ext-firefox
+          (cd apps/web/npm && npm pack --pack-destination ../../../release)
       - name: Extension in Chrome
-        run: node packaging/test_extension.mjs chrome "$(command -v google-chrome)"
+        run: node apps/packaging/test_extension.mjs chrome "$(command -v google-chrome)"
       - name: Extension in Firefox
-        run: node packaging/test_extension.mjs firefox "$(command -v firefox)"
+        run: node apps/packaging/test_extension.mjs firefox "$(command -v firefox)"
       - uses: actions/upload-artifact@v4
         with:
           name: web
           path: |
-            packaging/out/*.zip
-            packaging/out/*.tgz
+            release/*.zip
+            release/*.tgz
           if-no-files-found: error
 
   linux-desktop:
@@ -152,7 +152,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=/usr
           cmake --build build
           cmake --build build --target test_loader
-      - run: python3 integrations/linux/test_desktop.py build/linux_desktop
+      - run: python3 apps/linux/test_desktop.py build/linux_desktop
       - name: Install into a folder, as a package would
         run: |
           DESTDIR="$PWD/pkg" cmake --install build --component desktop

@@ -13,11 +13,6 @@
 build/
 release/
 cpp/pgo_data/
-windows_wic/codec_native.dll
-windows_wic/uwu_wic.dll
-windows_wic/uwu_view.exe
-windows_wic/uwu_converter.exe
-windows_wic/wic_selftest.exe
 
 # Python caches
 __pycache__/

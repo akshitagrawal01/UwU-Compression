@@ -43,7 +43,7 @@ Every pull request must uphold these invariants:
 3. **Byte-exact parity**:
    - **AVX2 vs SSE2** (`-march=x86-64-v3` and `-march=x86-64`) must produce byte-identical outputs.
    - **GCC vs Clang** must produce byte-identical encode and decode outputs (`enc_diff=0`, `dec_diff=0`).
-4. **File format changes**: a payload whose format changes gets a new magic, and old or unknown files must be refused with a clear error, never shown as garbage. Update [docs/BITSTREAM_SPEC.md](docs/BITSTREAM_SPEC.md), then regenerate `samples_uwu/` (`test_cpp.py --make-samples`) and `packaging/golden.json`.
+4. **File format changes**: a payload whose format changes gets a new magic, and old or unknown files must be refused with a clear error, never shown as garbage. Update [docs/BITSTREAM_SPEC.md](docs/BITSTREAM_SPEC.md), then regenerate `samples_uwu/` (`test_cpp.py --make-samples`) and `apps/packaging/golden.json`.
 5. **Round-trip and fuzz testing**: Run the C++ test and child-process fuzz suite before submitting:
 
 ```powershell

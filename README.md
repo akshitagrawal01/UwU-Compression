@@ -1,4 +1,4 @@
-<img src="packaging/icon/uwu.svg" width="96" height="96" alt="UwU-Compression icon">
+<img src="apps/packaging/icon/uwu.svg" width="96" height="96" alt="UwU-Compression icon">
 
 # UwU-Compression (`.uwu`)
 
@@ -26,7 +26,7 @@ This is a young, single-author project. No browser or phone opens `.uwu` by itse
 
 ### Windows
 
-Run **`UwU-Setup.exe`**. It installs a viewer, a converter with drag and drop, Explorer thumbnails and a right-click menu, for you only or for everyone on the PC. Remove it under **Settings > Apps > Installed apps**. It needs 64-bit Windows 10 or 11 and a processor with AVX2. The setup is not code-signed, so SmartScreen will probably warn you. Details: [windows_wic/README.md](windows_wic/README.md).
+Run **`UwU-Setup.exe`**. It installs a viewer, a converter with drag and drop, Explorer thumbnails and a right-click menu, for you only or for everyone on the PC. Remove it under **Settings > Apps > Installed apps**. It needs 64-bit Windows 10 or 11 and a processor with AVX2. The setup is not code-signed, so SmartScreen will probably warn you. Details: [apps/windows/README.md](apps/windows/README.md).
 
 ### Command line
 
@@ -351,11 +351,11 @@ So nearly all of the progress over `LLF6` is on former JPEGs.
 
 | Platform | State |
 | :--- | :--- |
-| [Windows](windows_wic/README.md) | Setup, viewer, converter, thumbnails, right-click menu |
-| [Chrome, Edge, Firefox extension](integrations/browser_ext/README.md) | Works in all three (newest version checked in Chrome and Edge); not in the stores |
-| [npm package](wasm/README.md) and [Python wheel](packaging/README.md) | Built and tested; not published |
-| [Linux desktop](integrations/linux/README.md) | Thumbnailer and image loader; not yet run on a Linux desktop |
-| [macOS Quick Look](integrations/macos/README.md) | Source only, never compiled |
+| [Windows](apps/windows/README.md) | Setup, viewer, converter, thumbnails, right-click menu |
+| [Chrome, Edge, Firefox extension](apps/browser/README.md) | Works in all three (newest version checked in Chrome and Edge); not in the stores |
+| [npm package](apps/web/README.md) and [Python wheel](apps/packaging/README.md) | Built and tested; not published |
+| [Linux desktop](apps/linux/README.md) | Thumbnailer and image loader; not yet run on a Linux desktop |
+| [macOS Quick Look](apps/macos/README.md) | Source only, never compiled |
 
 ---
 
@@ -363,7 +363,7 @@ So nearly all of the progress over `LLF6` is on former JPEGs.
 
 ```powershell
 py -3.12 .\test_cpp.py                                      # round trips, features, sample files, damaged files
-py -3.12 .\packaging\golden.py                              # same output on every platform?
+py -3.12 .\apps\packaging\golden.py                          # same output on every platform?
 ```
 
 ---

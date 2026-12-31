@@ -29,7 +29,7 @@ set(CODEC_ARCH "${default_arch}" CACHE STRING "native, portable or avx2")
 set_property(CACHE CODEC_ARCH PROPERTY STRINGS native portable avx2)
 option(PORTABLE "Same as -DCODEC_ARCH=portable" OFF)
 option(CODEC_BUILD_CLI "Build codec_cli" ON)
-option(CODEC_BUILD_LINUX_DESKTOP "Build the gdk-pixbuf loader and thumbnailer in integrations/linux" OFF)
+option(CODEC_BUILD_LINUX_DESKTOP "Build the gdk-pixbuf loader and thumbnailer in apps/linux" OFF)
 if(PORTABLE)
     set(CODEC_ARCH portable)
 endif()
@@ -102,7 +102,7 @@ if(WIN32 AND CODEC_ARCH STREQUAL "avx2")
 endif()
 
 if(CODEC_BUILD_LINUX_DESKTOP)
-    add_subdirectory(../integrations/linux linux_desktop)
+    add_subdirectory(../apps/linux linux_desktop)
 endif()
 
 # Python wheel (pyproject.toml, scikit-build-core).
