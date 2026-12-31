@@ -9,7 +9,7 @@ v3 uses a new file format. It does not open v1 or v2 files. v1.0.0 to v2.0.1 all
 - **Lossy (`V6F4`):** tuned for how images look (texture-aware quantization). `--psnr` gives the lowest pixel error instead. Rewritten in single precision: opens and saves faster and needs less memory for decoding. The tools `MRL`, `TIMD` and `ITMP` were removed.
 - **JPEG packing (`LLJ3`):** new coder, smaller and much faster than v2; it uses several threads for large files. Progressive JPEGs up to 256 megapixels (4:4:4), and those with unusual runs of empty blocks, are now packed too.
 - **New abilities:** 9 to 16 bits (lossless), gray, HDR information, animation, tiles with region decoding, small previews, checking after encoding.
-- **Windows:** `UwU-Setup.exe` with uninstaller, new converter and viewer, transparency in thumbnails, right-click menu.
+- **Windows:** `UwU-Setup.exe` with uninstaller, new converter and viewer, transparency in thumbnails, right-click menu. The converter puts a small preview into large pictures, so Explorer shows their thumbnails quickly.
 - **PNG output:** new writer that uses all processor cores. Opening a lossy photo to PNG is about 6 times faster and the PNG is about 20% smaller.
 - **New icon** for the Windows programs, `.uwu` files, the browser extension and Linux.
 - **Other platforms:** new browser extension, npm package, Python wheel with a Pillow plugin, Linux thumbnailer in C++.

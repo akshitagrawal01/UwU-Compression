@@ -58,6 +58,21 @@ HRESULT read_at(IStream* stream, uint64_t offset, uint8_t* dst, ULONG count, ULO
     return S_OK;
 }
 
+// The first bytes of the stream, at most n.
+HRESULT read_stream_start(IStream* stream, std::vector<uint8_t>& out, size_t n) {
+    LARGE_INTEGER zero{};
+    HRESULT hr = stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    if (FAILED(hr)) return hr;
+    try { out.resize(n); } catch (...) { return E_OUTOFMEMORY; }
+    size_t at = 0;
+    for (ULONG got = 1; at < n && got; at += got) {
+        got = 0;
+        if (FAILED(hr = stream->Read(out.data() + at, ULONG(n - at), &got))) return hr;
+    }
+    out.resize(at);
+    return S_OK;
+}
+
 HRESULT read_stream_all(IStream* stream, std::vector<uint8_t>& out) {
     if (!stream) return E_INVALIDARG;
     out.clear();
@@ -118,6 +133,19 @@ HRESULT decode_uwu_stream(IStream* stream, std::shared_ptr<Picture>& out, const 
         return hr;
     } catch (...) {
         return E_OUTOFMEMORY;
+    }
+}
+
+// The small preview in the file, or null.
+std::shared_ptr<Picture> load_preview(IStream* stream) {
+    const uwu::Api* api = uwu::api(g_hModule);
+    std::vector<uint8_t> raw;
+    if (!api || FAILED(read_stream_start(stream, raw, uwu::kPreviewBytes))) return nullptr;
+    try {
+        auto pic = std::make_shared<Picture>();
+        return uwu::decode_preview(*api, raw.data(), raw.size(), *pic) ? pic : nullptr;
+    } catch (...) {
+        return nullptr;
     }
 }
 
@@ -186,12 +214,18 @@ public:
         ReleaseSRWLockShared(&m_lock);
         if (!st) return E_UNEXPECTED;
 
-        uwu::DecodeOptions opt;
-        opt.preview = true;
-        opt.previewSize = static_cast<int>(std::min(cx, 4096u));
-        std::shared_ptr<Picture> img;
-        HRESULT hr = decode_uwu_stream(st.get(), img, opt);
-        if (FAILED(hr)) return hr;
+        // The preview stored in the file is quick. The whole picture is better when the preview is too small or has
+        // lost its transparency, but large pictures are refused, and then the preview still serves.
+        std::shared_ptr<Picture> img = load_preview(st.get());
+        const int need = img ? std::min({int(std::min(cx, 4096u)), std::max(img->fullW, img->fullH), uwu::kPreviewSide}) : 0;
+        if (!img || img->alpha || std::max(img->w, img->h) < need) {
+            uwu::DecodeOptions opt;
+            opt.preview = true;
+            std::shared_ptr<Picture> whole;
+            const HRESULT hr = decode_uwu_stream(st.get(), whole, opt);
+            if (SUCCEEDED(hr)) img = std::move(whole);
+            else if (!img) return hr;
+        }
 
         Picture small;
         const UINT sw = UINT(img->w), sh = UINT(img->h);

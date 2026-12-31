@@ -69,6 +69,37 @@ inline Meta png_meta(const Bytes& f, bool& lost, bool& animated) {
     return m;
 }
 
+// Pictures above this get a small preview for Explorer, which would have to decode all of them otherwise.
+constexpr uint64_t kPreviewFrom = 12000000;
+
+// Puts a small preview into a packed JPEG. The packed data stays as it is. Without success the file is not changed:
+// it is only harder to make a thumbnail of.
+inline void add_jpeg_preview(const Api& a, const Bytes& jpg, Bytes& packed) {
+    Picture s;
+    if (packed.size() < 16 || uint64_t(le32(&packed[8])) * le32(&packed[12]) <= kPreviewFrom) return;
+    if (FAILED(wic_decode(jpg.data(), jpg.size(), &CLSID_WICJpegDecoder, s, kPreviewSide)) || s.ch != 3) return;
+    for (size_t i = 0, n = s.stride() * size_t(s.h); i < n; i += 3) std::swap(s.px.get()[i], s.px.get()[i + 2]);
+    uwu_encode_params p{};
+    p.struct_size = sizeof(p);
+    p.width = s.w;
+    p.height = s.h;
+    p.channels = 3;
+    p.q = 16;  // like the previews of the codec
+    uint8_t* e = nullptr;
+    size_t n = 0;
+    if (a.encode(&p, s.px.get(), &e, &n) != 0) return;
+    const Bytes image = chunk(a, e, n, "IMG ");
+    a.free(e);
+    if (image.empty()) return;
+    // name, size, checksum over the file header, name, size and data; see section 4 of docs/BITSTREAM_SPEC.md
+    Bytes c = {'p', 'r', 'e', 'v'};
+    auto le = [&](uint32_t v) { for (int k = 0; k < 32; k += 8) c.push_back(uint8_t(v >> k)); };
+    le(uint32_t(image.size()));
+    le(crc32(image.data(), image.size(), crc32(c.data(), 8, crc32(packed.data(), 16))));
+    c.insert(c.end(), image.begin(), image.end());
+    packed.insert(packed.begin() + 16, c.begin(), c.end());
+}
+
 inline bool run_job(const Api& a, const Job& j, JobResult& r) {
     auto say = [&](const std::wstring& s) { r.note += (r.note.empty() ? L"" : L"; ") + s; };
     Bytes file, out;
@@ -91,15 +122,17 @@ inline bool run_job(const Api& a, const Job& j, JobResult& r) {
     if (jpeg && j.mode != Mode::Lossy) {
         Buf enc{a}, back{a};
         if (a.pack_jpeg(file.data(), file.size(), &enc.p, &enc.n) != 0) { r.error = a.error(); return false; }
+        out.assign(enc.p, enc.p + enc.n);
+        add_jpeg_preview(a, file, out);
         if (j.verify) {
-            if (a.unpack_jpeg(enc.p, enc.n, &back.p, &back.n) != 0 || back.n != file.size() || std::memcmp(back.p, file.data(), back.n)) {
+            if (a.unpack_jpeg(out.data(), out.size(), &back.p, &back.n) != 0 || back.n != file.size() || std::memcmp(back.p, file.data(), back.n)) {
                 r.error = L"Check failed: the packed JPEG does not unpack to the original. Nothing was saved.";
                 return false;
             }
             say(L"checked: unpacks to the same bytes");
         }
-        r.size = enc.n;
-        return write_file_safe(j.out, enc.p, enc.n, j.replace, r.error);
+        r.size = out.size();
+        return write_file_safe(j.out, out.data(), out.size(), j.replace, r.error);
     }
     if (j.mode == Mode::JpegOnly) { r.error = L"This is not a JPEG file."; return false; }
 
@@ -150,6 +183,7 @@ inline bool run_job(const Api& a, const Job& j, JobResult& r) {
     p.preset = j.fast ? UWU_PRESET_FAST : UWU_PRESET_DEFAULT;
     p.tune = j.tune;
     p.threads = j.threads;
+    p.preview = n > kPreviewFrom ? kPreviewSide : 0;
     p.verify = j.verify && !lossless;  // lossless is compared with the source pixels below
     auto blob = [](const Bytes& b, const uint8_t*& ptr, uint64_t& size) { if (!b.empty()) { ptr = b.data(); size = b.size(); } };
     blob(meta.icc, p.icc, p.icc_size);

@@ -32,6 +32,7 @@ namespace uwu {
 
 constexpr uint64_t kMaxPixels = 134217728ULL;        // same limit as the codec
 constexpr uint64_t kMaxPreviewPixels = 64000000ULL;  // for thumbnails, which nobody asked to decode
+constexpr int kPreviewSide = 512;                    // of the small preview the converter puts into large files
 constexpr uint64_t kMaxFileBytes = 512ULL * 1024 * 1024;
 
 using Bytes = std::vector<uint8_t>;
@@ -337,7 +338,8 @@ inline std::shared_ptr<uint8_t> alloc_px(uint64_t n) {
 
 // Decodes any stream Windows itself can read into 24-bit BGR, or 32-bit BGRA when it may have transparency.
 // `clsid` picks one decoder; the packed-JPEG path uses it so that it can never call back into uwu_wic.dll.
-inline HRESULT wic_decode(const uint8_t* data, size_t len, const CLSID* clsid, Picture& pic) {
+// maxSide: shrink to this longest side while reading, which is quick and needs little memory for JPEG.
+inline HRESULT wic_decode(const uint8_t* data, size_t len, const CLSID* clsid, Picture& pic, UINT maxSide = 0) {
     if (!data || !len || len > 0xFFFFFFFFu) return WINCODEC_ERR_BADIMAGE;
     ComPtr<IStream> st;
     st.attach(SHCreateMemStream(data, UINT(len)));
@@ -357,7 +359,15 @@ inline HRESULT wic_decode(const uint8_t* data, size_t len, const CLSID* clsid, P
     if (FAILED(hr = dec->GetFrame(0, fr.put()))) return hr;
     UINT w = 0, h = 0;
     if (FAILED(hr = fr->GetSize(&w, &h))) return hr;
-    if (!w || !h || uint64_t(w) * h > kMaxPixels) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    if (!w || !h || (!maxSide && uint64_t(w) * h > kMaxPixels)) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    IWICBitmapSource* src = fr.get();
+    ComPtr<IWICBitmapScaler> small;
+    if (const UINT side = std::max(w, h); maxSide && side > maxSide) {
+        w = std::max(1u, UINT((uint64_t(w) * maxSide + side / 2) / side));
+        h = std::max(1u, UINT((uint64_t(h) * maxSide + side / 2) / side));
+        if (FAILED(hr = fac->CreateBitmapScaler(small.put())) || FAILED(hr = small->Initialize(src, w, h, WICBitmapInterpolationModeFant))) return hr;
+        src = small.get();
+    }
     double dx = 0, dy = 0;
     if (SUCCEEDED(fr->GetResolution(&dx, &dy)) && dx > 0 && dy > 0) { pic.dpiX = dx; pic.dpiY = dy; }
     WICPixelFormatGUID pf{};
@@ -365,7 +375,7 @@ inline HRESULT wic_decode(const uint8_t* data, size_t len, const CLSID* clsid, P
     const bool jpegLike = clsid || IsEqualGUID(pf, GUID_WICPixelFormat24bppBGR) || IsEqualGUID(pf, GUID_WICPixelFormat8bppGray);
     ComPtr<IWICFormatConverter> conv;
     if (FAILED(hr = fac->CreateFormatConverter(conv.put()))) return hr;
-    hr = conv->Initialize(fr.get(), jpegLike ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA,
+    hr = conv->Initialize(src, jpegLike ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA,
                           WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
     if (FAILED(hr)) return hr;
     pic.w = int(w);
@@ -417,7 +427,6 @@ inline HRESULT fail(std::wstring* err, HRESULT hr, const std::wstring& text) {
 
 struct DecodeOptions {
     bool preview = false;  // nobody asked to open this file: refuse near-empty files that claim a huge size
-    int previewSize = 0;   // largest side needed; the file's own small preview is used when it is big enough
     bool pixels = true;    // false: packed JPEGs come back as `jpeg` only
 };
 
@@ -456,16 +465,7 @@ inline HRESULT decode(const Api& a, const uint8_t* blob, size_t len, const Decod
     }
 
     const uint32_t px = flags | UWU_DECODE_8BIT | UWU_DECODE_BGR | (pic.alpha ? UWU_DECODE_RGBA : UWU_DECODE_RGB);
-    bool done = false;  // previews in the file have no transparency
-    if (opt.previewSize > 0 && !pic.alpha && (i.flags & UWU_HAS_PREVIEW) && a.decode_preview(blob, len, px, &o) == 0) {
-        done = std::max(o.width, o.height) >= std::min(opt.previewSize, std::max(pic.fullW, pic.fullH));
-        if (!done) {
-            a.free(o.pixels);
-            o = uwu_image{};
-            o.struct_size = sizeof(o);
-        }
-    }
-    if (!done && a.decode(blob, len, 0, limit, px, &o) != 0) return fail(err, WINCODEC_ERR_BADIMAGE, a.error());
+    if (a.decode(blob, len, 0, limit, px, &o) != 0) return fail(err, WINCODEC_ERR_BADIMAGE, a.error());
     pic.px = std::shared_ptr<uint8_t>(o.pixels, a.free);
     pic.w = o.width;
     pic.h = o.height;
@@ -473,6 +473,24 @@ inline HRESULT decode(const Api& a, const uint8_t* blob, size_t len, const Decod
     if (!pic.px || pic.w <= 0 || pic.h <= 0 || pic.ch != (pic.alpha ? 4 : 3) || o.bit_depth != 8 || o.stride != pic.stride())
         return fail(err, WINCODEC_ERR_BADIMAGE, L"Unexpected answer from codec_native.dll.");
     return S_OK;
+}
+
+// The small preview stored in the file. The first kPreviewBytes of the file are enough. Transparent parts are white.
+constexpr size_t kPreviewBytes = 512 * 1024;
+inline bool decode_preview(const Api& a, const uint8_t* blob, size_t len, Picture& pic) {
+    pic = Picture{};
+    uwu_image o{};
+    o.struct_size = sizeof(o);
+    if (!is_uwu(blob, len) || a.decode_preview(blob, len, UWU_DECODE_8BIT | UWU_DECODE_BGR | UWU_DECODE_RGB, &o) != 0) return false;
+    pic.px = std::shared_ptr<uint8_t>(o.pixels, a.free);
+    pic.w = o.width;
+    pic.h = o.height;
+    pic.ch = o.channels;
+    pic.fullW = o.full_width;
+    pic.fullH = o.full_height;
+    pic.alpha = blob[5] == 2 || blob[5] == 4;  // of the real image
+    pic.orientation = o.orientation >= 1 && o.orientation <= 8 ? o.orientation : 1;
+    return pic.px && pic.w > 0 && pic.h > 0 && pic.ch == 3 && o.stride == pic.stride();
 }
 
 } // namespace uwu

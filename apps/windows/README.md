@@ -38,7 +38,8 @@ program opened `.uwu` files before, it gets them back.
 - **Right-click menu** on PNG, JPG, BMP, TGA, PPM and .uwu files, also for many selected files. On Windows 11 it is under
   **Show more options**; the short menu only accepts programs from signed packages.
 - **Thumbnails and preview pane** in Explorer, with transparency, and a WIC decoder for programs that use Windows' own
-  image support. Thumbnails refuse files above 64 megapixels.
+  image support. The converter puts a small preview (longest side 512) into pictures above 12 megapixels, so that their
+  thumbnails are quick. Without a preview, thumbnails refuse files above 64 megapixels.
 - `codec_cli.exe` for scripts.
 
 PNG and JPG files keep opening with the programs you use now.
