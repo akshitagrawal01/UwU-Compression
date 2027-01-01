@@ -131,7 +131,7 @@ Public sets, measured with the **previous** lossless coder (`LLF6`) and not repe
 
 ### Lossy
 
-Measured on 2027-01-01 with the current coder (`V6F5`). None of these pictures was used to tune the settings we ship.
+Measured on 2027-01-01 with the current coder (`V6F5`). The last round of tuning used neither set. In the mixed set, the 2 CLIC photos, the 2 DIV2K photos and the 6 screenshots (drawn by our own script) come from older test sets that we ran often during development, so results on those may be a little too good.
 
 **File size at equal quality, against `avifenc` 1.4.2 (aom 3.14.1) at its default setting.** Quality is `SSIMULACRA2`, averaged over scores 55 to 88:
 
