@@ -18,6 +18,8 @@
 
 This is a young, single-author project. No browser or phone opens `.uwu` by itself, and the lossy mode needs a patent review before commercial use. **Keep your originals.**
 
+**Who made it:** idea and direction by Akshit Agrawal. The software was written and tested by Claude, an AI model made by Anthropic.
+
 > **v3 is a new format.** Files made with v1 or v2 do not open in v3, and the reverse. Convert old files back with the old version first.
 
 ---
@@ -26,7 +28,7 @@ This is a young, single-author project. No browser or phone opens `.uwu` by itse
 
 ### Windows
 
-Run **`UwU-Setup.exe`**. It installs a viewer, a converter with drag and drop, Explorer thumbnails and a right-click menu, for you only or for everyone on the PC. Remove it under **Settings > Apps > Installed apps**. It needs 64-bit Windows 10 or 11 and a processor with AVX2. The setup is not code-signed, so SmartScreen will probably warn you. Details: [apps/windows/README.md](apps/windows/README.md).
+Download **`UwU-Setup.exe`** from the [releases page](https://github.com/akshitagrawal01/UwU-Compression/releases) and run it. It installs a viewer, a converter with drag and drop, Explorer thumbnails and a right-click menu, for you only or for everyone on the PC. Remove it under **Settings > Apps > Installed apps**. It needs 64-bit Windows 10 or 11 and a processor with AVX2. The setup is not code-signed, so SmartScreen will probably warn you. Details: [apps/windows/README.md](apps/windows/README.md).
 
 ### Command line
 
@@ -439,7 +441,6 @@ py -3.12 .\apps\packaging\golden.py                          # same output on ev
 - Lossy images are 8-bit only; more bits need lossless mode.
 - Region decoding is only quick for files made with `--tile`, which adds up to about 3% to the size.
 - A lossy tiled image at strong compression can show tile borders in smooth areas. Use tiles of 512 or more and `q` up to about 20.
-- **Patents:** the lossy mode uses methods related to HEVC, VVC and AV1 that may be patented, and the lossless mode uses rANS coding, which also needs a check. A build with `V6_CONSERVATIVE_ONLY` leaves out the lossy tools we consider most risky. Read [docs/PATENT_REVIEW.md](docs/PATENT_REVIEW.md) before commercial use. It is an engineering list, not legal advice.
 
 ---
 
