@@ -13,7 +13,7 @@
 | Mode | What it does well | Where others are better |
 | :--- | :--- | :--- |
 | **Lossless** | On 30 everyday photos: 21% smaller than JPEG XL and 32% smaller than WebP at their default settings, and about 9 times faster to save. The gain is large for photos that were once JPEGs and small for others | WebP opens about 1.5 times faster; JPEG XL and WebP are supported by many programs |
-| **Lossy** | Smaller than AVIF (speed 4, default settings) at equal quality: about 10–15% by `SSIMULACRA2`, 0–8% by most other metrics | AVIF tuned for `SSIM` or `PSNR` is 12–17% smaller at equal `PSNR-Y`; browsers open AVIF directly |
+| **Lossy** | On 30 everyday photos: about 22% smaller than AVIF at its default setting and 14% smaller than slow AVIF at equal quality, and opens more than twice as fast. On a harder mixed set the gain was 16% and 10% | Saving is no faster than default AVIF; AVIF tuned for `SSIM` or `PSNR` was 12–17% smaller at equal `PSNR-Y`; browsers open AVIF directly |
 | **JPEG packing** | Makes existing `.jpg` files about 21% smaller and gives back exactly the same bytes; about as small as Lepton and faster in total on 49 test files | Lepton and JPEG XL are supported by more programs |
 
 This is a young, single-author project. No browser or phone opens `.uwu` by itself, and the lossy mode needs a patent review before commercial use. **Keep your originals.**
@@ -129,9 +129,56 @@ Public sets, measured with the **previous** lossless coder (`LLF6`) and not repe
 - `--fast` files are 1.7–1.9% larger on the 2K sets, still smaller than `cjxl -e 9`.
 - The sizes of the other codecs were recorded for v1 on the same images.
 
-### Lossy, Kodak, 24 photos
+### Lossy
 
-Measured with the **previous** lossy coder (`V6F4`) and not repeated yet; this also holds for the lossy speeds below. In a test on 12 other pictures that were not used for tuning, `V6F5` files were 3.6% (`SSIMULACRA2`) to 9.6% (`PSNR`) smaller than those of `V6F4`.
+Measured on 2027-01-01 with the current coder (`V6F5`). None of these pictures was used to tune the settings we ship.
+
+**File size at equal quality, against `avifenc` 1.4.2 (aom 3.14.1) at its default setting.** Quality is `SSIMULACRA2`, averaged over scores 55 to 88:
+
+| Codec | 30 everyday photos | 95% range | Mixed set, 21 pictures | 95% range |
+| :--- | :---: | :---: | :---: | :---: |
+| **UwU** | **`−21.8%`** | `−25.3` to `−18.7%` | **`−15.7%`** | `−26.4` to `−7.1%` |
+| **UwU `--fast`** | **`−19.8%`** | `−23.4` to `−16.5%` | **`−12.6%`** | `−24.2` to `−2.9%` |
+| AVIF default | `0` | – | `0` | – |
+| AVIF slow (`-s 4 -d 10 -y 420 -a tune=iq`) | `−9.1%` | `−11.2` to `−7.1%` | `−6.8%` | `−12.1` to `−1.4%` |
+| JPEG XL 0.11.2 | `+7.4%` | `+1.6` to `+14.4%` | `+38.4%` | `+17.1` to `+71.7%` |
+| WebP 1.6.0 | `+39.4%` | `+33.9` to `+45.6%` | `+71.1%` | `+48.5` to `+106.6%` |
+| Jpegli | `+53.5%` | `+39.7` to `+71.0%` | `+107.7%` | `+60.1` to `+176.7%` |
+| JPEG (libjpeg-turbo 3.1.4.1, progressive) | `+71.4%` | `+55.7` to `+91.6%` | `+132.5%` | `+79.3` to `+205.9%` |
+
+**The same files by two other metrics:**
+
+| Codec | Everyday, `Butteraugli` | Everyday, `PSNR` | Mixed, `Butteraugli` | Mixed, `PSNR` |
+| :--- | :---: | :---: | :---: | :---: |
+| **UwU** | **`−26.7%`** | **`−21.1%`** | **`−13.3%`** | **`−6.6%`** |
+| AVIF slow | `−14.4%` | `−5.8%` | `−5.9%` | `+1.2%` |
+
+**Wins and losses:** on the everyday photos UwU was smaller than both AVIF settings for 30 of 30. On the mixed set it was smaller than default AVIF for 18 of 21 and than slow AVIF for 18 of 21; the three losses to slow AVIF are screenshots. The gain depends on the pictures: only 6% on the 10 camera photos of the mixed set, 29% on its 6 screenshots.
+
+**Speed and memory,** at `SSIMULACRA2` 75, all programs on the same 4 cores, 4 pictures per set, program start and file access included:
+
+| Codec | Everyday: save MP/s | Open MP/s | Memory | Mixed: save MP/s | Open MP/s | Memory |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **UwU** | `3.6` | `51.2` | 132 MB | `3.1` | `36.3` | 70 MB |
+| **UwU `--fast`** | `5.5` | `52.8` | 132 MB | `5.5` | `39.5` | 70 MB |
+| AVIF default | `3.8` | `18.6` | 196 MB | `3.3` | `17.5` | 107 MB |
+| AVIF slow | `0.6` | `18.0` | 273 MB | `0.5` | `17.3` | 145 MB |
+| JPEG XL | `2.8` | `39.1` | 290 MB | `2.0` | `31.6` | 273 MB |
+| WebP | `6.7` | `47.8` | 65 MB | `6.7` | `37.5` | 34 MB |
+| Jpegli | `21.4` | `43.4` | 84 MB | `20.8` | `37.2` | 44 MB |
+| JPEG | `34.9` | `55.1` | 23 MB | `29.2` | `45.0` | 14 MB |
+
+AVIF is opened to an uncompressed PNG because its tool cannot write PPM; the others are opened to PPM, which costs a little less.
+
+**What to keep in mind:**
+
+- The everyday photos are private and cannot be shared, so others cannot repeat that column. Most of them were JPEGs before.
+- The mixed set has 25 pictures; three are 16-bit or have transparency and are not part of this lossy test, and one flat graphic is left out of the averages because UwU stored it exactly at every setting (in the smallest file).
+- These are computed metrics. Nobody has compared the images in a controlled viewing test yet.
+
+#### Older test with other AVIF tunings
+
+Measured with the **previous** lossy coder (`V6F4`) on the 24 Kodak photos and not repeated. It is kept because it shows where AVIF is better.
 
 Median file size difference at equal quality (BD-rate), all AVIF at `avifenc` speed 4:
 
@@ -149,13 +196,11 @@ Median file size difference at equal quality (BD-rate), all AVIF at `avifenc` sp
 | Default, 10-bit | **`−0.1%`** | **`−5.7%`** | **`−1.6%`** | **`−2.9%`** | **`−10.2%`** |
 | `tune=ssim`, 10-bit | `+17.0%` | `+1.0%` | `+4.0%` | **`−10.7%`** | **`−20.1%`** |
 
-These are computed metrics. Nobody has compared the images in a controlled viewing test yet.
-
-### Speed
+### Speed, older test
 
 Seconds per megapixel on a 4-core / 8-thread laptop on mains power, 5 CLIC photos (2K), median of 7 rounds in shuffled order. Program start and file access are included. Other programs used about 10–25% of the processor during the test, so treat these as approximate.
 
-The lossless rows were measured with the previous coder (`LLF6`); newer lossless speeds are in the table above.
+Both tables were measured with the previous coders (`LLF6` and `V6F4`); newer speeds are in the sections above.
 
 | Lossless, 8 threads | Encode | Decode |
 | :--- | :---: | :---: |
@@ -174,7 +219,7 @@ An earlier run (3 photos, 5 rounds) had UwU v2.0.1 at `0.370` / `0.192`. With on
 
 PPM files are not compressed, so those columns show the codec itself. AVIF's tool cannot write PPM. Our times in the last column are from before the new PNG writer: on 3 other CLIC photos it cut lossy decoding to PNG from `0.274` to `0.045`, with JPEG XL at `0.131`. Every codec ran at one medium quality setting; the settings do not give exactly the same quality.
 
-The size comparison above was made before the last speed-up of the lossy encoder. Against that version, files are now about 0.2–0.5% larger at equal quality (median of 12 images), and about 1% with `--fast`.
+The older size test with other AVIF tunings was made before a speed-up of the lossy encoder. Against that version, files are now about 0.2–0.5% larger at equal quality (median of 12 images), and about 1% with `--fast`.
 
 ### JPEG packing
 
